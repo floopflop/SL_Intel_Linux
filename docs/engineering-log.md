@@ -1084,3 +1084,126 @@ device tree in which the reader disappears just after the hook has found it: bac
 returns in 0.5 s; back after 6.7 s, in 7.0 s; never back, it gives up after 12.7 s with exit 0. My first run
 of that test removed the fake reader before the hook started and so tested nothing; the hook exited at
 once, correctly, having found no reader.
+
+## 2026-12-04: touchpad still "twitchy" at touch-down and lift-off; what the pipeline does there
+Report after a month of use: the pointer jitters at initial contact and at lift-off, precise start and stop points
+are hard; Apple's trackpads as the reference. Nothing changed yet; this entry is the analysis and the recorder.
+What Apple does, as far as it is visible: the private MultitouchSupport framework reports each contact with a
+state of eight stages (not touching, starting, hovering, making, touching, breaking, lingering, leaving; names from
+the OpenMultitouchSupport wrapper) plus ellipse and total signal. A fingertip's centroid moves as the pad flattens
+on landing and rolls off on lifting; a stack that knows "making" and "breaking" from "touching" can keep those
+phases away from the pointer. Their filtering is unpublished.
+Three mechanisms in ours, found by reading the patched iptsd (fffa8fc):
+1. contacts/stability/stabilizer.hpp, stabilize_position: a per-frame move below [Contacts] PositionThresholdMin
+(fork default 0.04 cm, divided by the pad's diagonal and applied to the normalised vector, so about 0.33 mm
+horizontally and 0.22 mm vertically on a 12 x 8 cm pad) is discarded, `current.mean = last.mean`, and the held
+position is what the next frame is compared with, so the output stays put until the finger has travelled the
+threshold and then jumps the whole way. A harness around the real class (constant speed, 120 frames/s): 3 mm/s
+gives a 0.35 mm step every 118 ms, 10 mm/s a 0.33 mm step every 34 ms, 30 mm/s a 0.5 mm step every second frame;
+vertically 0.225 mm steps. Everything below about 40 mm/s is a staircase. The Oct 28 note that "the gaussian
+fit on 8-bit heatmaps steps in ~0.3 mm increments on alternate frames at slow speeds" described this filter, not
+the fit; PositionSmoothing 0.5 was added to soften it.
+2. Patch 0004 keeps a contact that has disappeared moving at its last velocity for LiftGraceMs (50 ms), so that a
+flick keeps its momentum. The velocity is a 0.5/0.5 low-pass of frame differences, and on a deliberate stop the
+last frames are the lift-off roll: the pointer is carried on after the finger has left.
+3. A new contact is emitted from the first frame in which the blob crosses ActivationThreshold, and that sample
+seeds the smoothing ("so touch-down position is exact"): the landing drift goes straight through. libinput needs
+four samples before it emits motion (TOUCHPAD_MIN_SAMPLES), 33 ms, which hides only the start of it.
+libinput has a size-based make/break of its own: with AttrTouchSizeRange a touch stays "hovering" until its major
+axis passes the upper bound (motion history reset: "avoid jumps when landing a finger") and ends below the lower
+one, with the last point restored ("ignore motion when ... touch size fell below the threshold"). Whether iptsd's
+fitted size moves enough during landing to drive that is a question for the data.
+Plan: replace the deadband and the fixed smoothing by a speed-adaptive low-pass (1-euro filter); gate position
+change while a contact's signal is rising or falling fast (in iptsd, by amplitude; or libinput's size range);
+extrapolate at lift only for real flicks and multi-finger scrolls. Each to be evaluated by replay first.
+Recorder: tools/capture-feel.py (root). tools/capture2.sh would not do: iptsd-dump runs Runner::run, which sets
+the device to single-touch mode when it stops, and the daemon sets multitouch only once at its start, so after a
+dump the touchpad is in the firmware's mode until iptsd restarts (read from the code, not tested); and the dump
+has no timestamps, replay assumes 120 frames/s. The new script opens the hidraw node next to the running iptsd,
+sends nothing but the get-feature for the metadata report (id 0x06, 119 bytes; iptsd-check-device does the same
+at every udev event), and writes every report with the monotonic time: a .bin in iptsd-dump's layout
+(hidraw_devinfo, u32 descriptor size, descriptor, then u64 size + bytes for the metadata feature and for each
+read), an .idx with ordinal, time, size, report id, the report header's own 16-bit timestamp and the offset, the
+events of the touchpad's six input nodes with the kernel's monotonic stamps, phase markers, and a .meta.json
+with the configuration. Thirteen prompted phases, 157 s of gestures: land-hold-lift normal and light, hold still,
+slow horizontal, vertical and circular drags, real targeting, normal use, press-to-click, scroll flicks, slow
+scrolls, taps. The report ids come from the descriptor by iptsd's own rules (touch data: 0x07 0x08 0x0a 0x0b 0x0c
+0x0d 0x12 0x1a 0x1c, 63 to 7487 bytes), read from sysfs without root.
+Tested without root: the ioctl numbers against the kernel headers; the descriptor walk against the real
+descriptor; and end to end with a SEQPACKET socket standing in for hidraw and a pipe for evdev, synthetic IPTS
+reports (a metadata frame, then HeatmapDimensions + HeatmapData frames with a drifting gaussian blob): the real
+iptsd-replay read the .bin, printed the planted metadata, produced one frame per recorded report (240 of 240) and
+a contact in exactly the 200 frames that had the blob, moving in the right direction; .idx offsets and sizes
+match the .bin to the last byte. Heatmap polarity for the record: touch lowers the value (255 is no signal).
+Not testable without root: the three ioctls and the non-blocking reads on the real nodes.
+
+## 2026-12-04 night: the recording, what it showed, and the motion conditioning (iptsd patches 0010-0012)
+tools/capture-feel.py ran first time on the real nodes ("Looks complete", firmware nodes silent): 13330 reports,
+13328 heatmap frames (id 0x0a, 999 bytes; two reports of id 0x0c exactly 120.0 s apart carry no frame), 37532
+events on the virtual touchpad. The pad is 12.00 x 8.00 cm, the heatmap 18 x 26 cells (4.6 mm pitch), neutral
+about 180 of 255, a finger takes it down to about 63. The reports' own timestamp counts 80 units of 100 us per
+frame: 8.0 ms, 125 frames/s, not the 120 that the replay tool and the config comments assumed. After a lift the
+device sends 15 more empty frames (120 ms), which is what lets the daemon time its lift grace at all.
+Raw fit (replay with the stabilizer's lower thresholds at 0), finger deliberately still, 13 touches:
+- at rest the centre is steady: 0.02 mm (std) in firm holds, 0.04 to 0.06 in a light 6 s hold, 0.3 mm peak to peak;
+- landing: the first frame is 0.20 mm (median, 0.68 at p90) from where the finger settles, 0.10 after 80 ms, 0.06
+  after 160 ms; the signal summed over the blob starts at 0.71 of its settled value and reaches 0.94 after 120 ms;
+- lift: the last frame sits 0.26 mm off (median; 0.92 and 1.58 mm in the two worst of eight) with the signal at
+  0.49; the frame before, 0.07 mm (1.17 at worst) with the signal at 0.92;
+- the fitted size stays within 0.97 to 1.03 of its settled value throughout, so libinput's AttrTouchSizeRange,
+  which I had put forward, has nothing to work with. Amplitude and summed signal do move.
+What iptsd emitted: in 4 of the 8 still lifts the position moved after the finger had gone, 0.72 to 2.36 mm in 7
+or 8 updates over the 64 to 72 ms until the lift event, from raw last-frame jumps of 0.29 to 0.67 mm: patch 0004
+extrapolating the lift-off wobble. In the real pointing phase 10 of 16 lifts did it, 0.49 to 1.30 mm. Landing: 0.2
+to 0.9 mm of emitted creep in the first 300 ms in 11 of 13 touches.
+Other measurements that shaped the design: speed in the 50 ms before the last two frames is 0 to 16 mm/s for
+pointing, slow drags, slow scroll stops and taps (one pointer flick at 92) and 193 to 483 mm/s for scroll flicks;
+slow scroll stops were carried on by 0.1 to 0.4 mm as well. Slow drags as this user makes them run at 7 to 22
+mm/s; at that speed the deadband plus smoothing emits an update nearly every frame, but of uneven size (0.025 to
+0.24 mm, p10 to p90). 31 contact frames (0.23%) were marked unstable, every one because the fitted orientation of
+a nearly round blob (aspect 1.12) turned by more than 15 degrees, 23 of them in scroll flicks at about 350 mm/s:
+the daemon skips such a frame.
+Design, each part scored by simulation before any C++ (pointer motion through a model of libinput 1.32's touchpad
+path: elliptical hysteresis with the fuzz as margin, per-update deltas, the low-speed deceleration of
+touchpad_accel_profile_linear, 11.68 px per mm times min(0.9, 0.1 v + 0.3); "current" is the recorded evdev
+stream through the same model):
+- gate on the change of the summed signal over 40 ms: separates the last two frames (0.40 median) and landing
+  (0.12) from slow drags (0.018, p99 0.084) but not a click press (0.032, p90 0.062), and holds back only half the
+  landing creep; as a drop against the maximum of the previous ten frames it catches 98% of last frames and 82% of
+  the ones before at 0.5% of mid-contact frames (threshold 0.15);
+- a lock on the landing position (120 ms or 0.6 mm) removed the landing creep but took 4% of all travel, 0.6 mm
+  from every touch that lands moving; discarding only motion slower than 8 mm/s for 150 ms keeps 99%;
+- 1 euro filter: 2 Hz + 0.6 Hz per mm/s, derivative cutoff 5 Hz. With 1 Hz and the paper's 1 Hz derivative
+  cutoff the lag at speed was 13 ms and only 47% of the first 100 ms of travel arrived (current: 60%);
+- libinput's hysteresis margin: 0 lets 3 px/s of creep through at rest, 0.12 mm 0.25 px/s, 0.25 mm 0.1 px/s.
+Result of the chosen set on the recording, current -> new (C++ output): lift after pointing 4.2 / 10.5 / 18.7 px
+(median / p90 / max) -> 0.0 / 1.0 / 1.3; still lift at worst 27.0 -> 4.5 px; landing at worst 4.7 -> 1.9 px;
+creep while holding 0.34 -> 0.24 px/s; unevenness of slow drags (rms deviation of per-frame travel from its
+9-frame mean, relative) 0.56 -> 0.15; lag above 30 mm/s 17 -> 5 ms (median, from the simulation); share of the
+first 100 ms of travel delivered 0.60 -> 0.78; net travel 0.999 -> 0.995. Scroll flicks coast 4.9 to 12.1 mm
+(recorded today: 4.3 to 14.7), slow scroll stops not at all.
+Implementation: 0010 adds Contact::strength (sum of the heatmap above neutral over the fitted cluster's bounds;
+correlation with the Python figure 0.989). 0011 adds core::ContactFilter (src/core/generic/contact-filter.hpp)
+and the [Touchpad] keys FilterMinCutoff, FilterBeta, FilterDerivativeCutoff, SettleMs, SettleSpeed, BreakDrop,
+BreakSpeed, CoastMinSpeed; touch.hpp runs it per contact in millimetres before the motion scaling, and a held
+contact continues with the filter's velocity from eight to three frames before the end, times the motion scale,
+zero below CoastMinSpeed. Everything defaults to off and to the old code path. 0012 makes iptsd-replay use 8 ms
+frames and print z, fx/fy and, per frame, the contacts the daemon would lift with their coast velocity. Checked
+against the Python reference on the recording: positions agree to 0.0002 mm (the print resolution), coast
+velocities to 0.002 mm/s at 20 lifts. Config: PositionThresholdMin = 0, OrientationThresholdMax = 180 (no more
+skipped frames), PositionSmoothing dropped, HysteresisMm 0.25 -> 0.12, the eight new keys. install.sh iptsd now
+also rebuilds when a patch or build.sh is newer than the built binary: after a pull, the old binary with the new
+configuration (no deadband, no smoothing, old coasting) would be worse than either.
+Not addressed: pressing to click moves the centre by 0.46 mm (median, 0.85 max) while the signal rises by 17%,
+and releasing moves it back; the signal change is too close to that of an ordinary slow drag to gate on, and
+libinput pins the finger only from the button event on. The slow roll of the centre in the 50 to 80 ms before
+some lifts, while the signal is still full, is only damped by the filter. The libinput stage is a model; the
+numbers are for comparing variants on one recording of one user, not predictions of pixels.
+Lesson: three earlier readings were wrong and all three were checkable: the frame rate (assumed, never measured:
+the reports carry a timestamp), the 0.3 mm steps (blamed on the fit, produced by a filter one stage later), and
+the helpfulness of patch 0004 (written for flicks, never looked at on a deliberate stop). Record the gesture that
+is complained about and look at what was emitted before theorising; and score a filter on the user's own data
+through the next stage's logic, not on the raw trace.
+Result: installed with `sudo ./install.sh iptsd` on Dec 4 at 23:17 (no rebuild; the installed binaries are
+identical to the build tree and the configuration to the repository's) and in daily use since, across the update
+to kernel 7.3.8. User, Dec 9: "everything feels great".

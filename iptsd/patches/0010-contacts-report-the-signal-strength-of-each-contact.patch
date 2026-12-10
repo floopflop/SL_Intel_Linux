@@ -1,0 +1,58 @@
+From b65fba2b1e5fb4c2108465d1818cbedd9988ee36 Mon Sep 17 00:00:00 2001
+From: floopflop <floop@tuta.com>
+Date: Fri, 4 Dec 2026 23:16:25 -0500
+Subject: [PATCH 10/12] contacts: report the signal strength of each contact
+
+The fitted size of a fingertip hardly changes while the finger lands or
+leaves (0.98 to 1.00 of its settled value in the first 300 ms, measured on
+the Surface Laptop 7), so it cannot tell a landing or breaking contact from
+a resting one. The amount of signal can: summed over the cells of the
+cluster it starts at about 0.7 of the settled value and falls to about 0.4
+in the last frame before the contact disappears.
+
+Contact::strength carries that sum (heatmap above the neutral value, over
+the bounds that were used for the fit). Nothing uses it in the contact
+pipeline itself.
+---
+ src/contacts/contact.hpp            | 7 +++++++
+ src/contacts/detection/detector.hpp | 6 ++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/src/contacts/contact.hpp b/src/contacts/contact.hpp
+index 331ad7b..0a97a55 100644
+--- a/src/contacts/contact.hpp
++++ b/src/contacts/contact.hpp
+@@ -58,6 +58,13 @@ public:
+ 	 */
+ 	std::optional<bool> stable = std::nullopt;
+ 
++	/*
++	 * The signal of the contact: the sum of the heatmap above the neutral value over the
++	 * cells of its cluster. It grows while a finger is landing and collapses in the last
++	 * frames before it leaves, which the fitted size does not show.
++	 */
++	T strength = casts::to<T>(0);
++
+ public:
+ 	static std::optional<Contact<T>> find_in_frame(const usize index,
+ 	                                               const std::vector<Contact<T>> &frame)
+diff --git a/src/contacts/detection/detector.hpp b/src/contacts/detection/detector.hpp
+index 05926c1..700af73 100644
+--- a/src/contacts/detection/detector.hpp
++++ b/src/contacts/detection/detector.hpp
+@@ -234,6 +234,12 @@ public:
+ 			                               size.template cast<T>(),
+ 			                               gsl::narrow_cast<T>(orientation),
+ 			                               m_config.normalize});
++
++			// min() and max() of the bounds are inclusive
++			const Vector2<Eigen::Index> extent = p.bounds.sizes() + one;
++			contacts.back().strength = m_img_neutral
++				.block(p.bounds.min().y(), p.bounds.min().x(), extent.y(), extent.x())
++				.sum();
+ 		}
+ 	}
+ };
+-- 
+2.56.1
+

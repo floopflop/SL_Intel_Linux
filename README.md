@@ -41,7 +41,7 @@ Before you start:
 | Webcam frame rate | 18.8 fps and a wrong pixel rate: the sensor runs from a 12 MHz clock, the driver only knows 19.2 MHz | Accept 12 MHz and scale both PLL multipliers (400 to 640) | `ov02c10` module |
 | Webcam trails | Flickering horizontal line fragments behind moving objects: IPU7 capture DMA does not snoop the CPU caches and the driver flushes buffers only once | Flush each buffer before it is queued and when it is dequeued | `intel-ipu7-isys` module |
 | Webcam picture | Flat, uncalibrated software ISP: vignetting, poor white balance, slow and bright exposure, noise, mains flicker bands | Lens shading from the module EEPROM, shading-aware AWB, fast exposure control with frame-length extension, anti-banding, spatial + temporal denoise, YUYV output for V4L2 apps | `libcamera/` patch + tuning |
-| Touchpad | Blinks at the end of gestures, twitchy cursor after resume, two close fingers merged, scroll too fast, no palm rejection; iptsd stopped until the next boot or resume by package updates that run `udevadm trigger` | Tracker-level lift grace, evdev fuzz (libinput hysteresis), cluster merging in the detector, motion scaling, thresholds, libinput palm quirk, udev rule that survives `change` events | `iptsd/` patches + `configs/` |
+| Touchpad | Blinks at the end of gestures, twitchy cursor after resume, two close fingers merged, scroll too fast, no palm rejection; iptsd stopped until the next boot or resume by package updates that run `udevadm trigger`; pointer twitching at touch-down and lift-off, slow motion in steps | Tracker-level lift grace, evdev fuzz (libinput hysteresis), cluster merging in the detector, motion scaling, thresholds, libinput palm quirk, udev rule that survives `change` events; motion conditioning per contact (speed-adaptive low-pass, settling after touch-down, no motion from a leaving finger, coasting for flicks only) | `iptsd/` patches + `configs/` |
 | Keyboard dead at login screen | SAM keyboard appears ~8 s into boot, while the greeter starts | Load `surface_aggregator_registry` and `surface_hid` early | `configs/etc/modules-load.d` |
 | Keyboard, battery, power button dead for a whole boot | `surface_serial_hub: failed to setup IRQ`: when the SAM driver loads before the Lunar Lake pin controller (it does once it sits in the initramfs), its wake-GPIO lookup fails and the driver gives up instead of deferring | modprobe softdep loading `pinctrl_intel_platform` first | `configs/etc/modprobe.d` |
 | Camera gone after a DKMS build | dracut copies every out-of-tree module and its dependencies into the initramfs; the IPU7 driver then probes there without its firmware and never recovers | dracut omit list for the camera and audio modules | `configs/etc/dracut.conf.d` |
@@ -96,7 +96,7 @@ can also pull in the newest kernel's `kernel-core` without its `kernel-modules` 
 `kernel-devel-matched` dependency); `install.sh deps` completes such a kernel.
 
 **Touchpad.** `iptsd/build.sh` clones the alex-lentz fork of iptsd (it carries the Sensel haptic
-touchpad support this laptop needs), applies the nine patches in `iptsd/patches/`, and builds it
+touchpad support this laptop needs), applies the twelve patches in `iptsd/patches/`, and builds it
 with fmt, spdlog and inih from iptsd's own meson wraps, linked statically: the installed binaries
 depend only on the toolchain's runtime (glibc, libstdc++, libgcc_s). The distribution's sonames of
 two of them changed with this release (Fedora 44 to 45: fmt 11 to 12, spdlog 1.15 to 1.17; inih is
@@ -143,8 +143,16 @@ package (it says so if the patch needs porting).
 
 `/etc/iptsd.d/99-surface-laptop-7-touchpad.conf`: `ActivationThreshold`/`DeactivationThreshold`
 (24/20), `PeakSuppressionRadius`/`Factor` (2 / 0.3, keeps close fingers apart), `LiftGraceMs` (50),
-`PositionSmoothing` (0.5), `TwoFingerMotionScale` (0.45, scroll/pinch speed), `MultiFingerMotionScale`
-(0.6, three-finger gestures), `HysteresisMm` (0.25). Restart with `sudo systemctl restart 'iptsd@*'`.
+`TwoFingerMotionScale` (0.45, scroll/pinch speed), `MultiFingerMotionScale` (0.6, three-finger
+gestures), `HysteresisMm` (0.12, libinput's dead zone: the travel before the pointer starts or
+reverses). Pointer feel, all per contact and in mm and mm/s: `FilterMinCutoff` (2.0 Hz; lower is
+steadier at rest and slower to start), `FilterBeta` (0.6; higher follows fast motion more closely
+and lets more noise into slow motion), `SettleMs`/`SettleSpeed` (150 / 8: after touch-down, motion
+slower than this is ignored for that long), `BreakDrop`/`BreakSpeed` (0.12 / 30: a slow finger
+whose signal has dropped this far is leaving and does not move the pointer), `CoastMinSpeed` (60:
+only a lift faster than this keeps its momentum; lower it if flicks stop dead, raise it if the
+pointer or a scroll drifts on after you stop). The file explains each with the measurement behind
+it. Restart with `sudo systemctl restart 'iptsd@*'`.
 
 `/usr/share/libcamera/ipa/simple/ov02c10.yaml`, section `Agc`: `exposureValue` (brightness in
 stops, -0.5), `flickerPeriod` (8333 us for 60 Hz mains, 10000 for 50 Hz, 0 off), `longExposureGain`
@@ -229,7 +237,9 @@ rebuilt the modules and the version lock kept libcamera).
 ## Diagnostics
 
 `tools/`: `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; raw heatmap +
-evdev recording with prompted gestures), `metrics.py` and `hmstats.py` (analyse an
+evdev recording with prompted gestures), `capture-feel.py` (root; a listen-only recording of the
+raw reports with timestamps and of the touchpad's input nodes, prompted for landing, lifting, slow
+motion, clicks and flicks; iptsd keeps running and `iptsd-replay` reads the result), `metrics.py` and `hmstats.py` (analyse an
 `iptsd-replay` run of such a recording: `iptsd/src/build/src/iptsd-replay <raw.bin>`).
 `libcamera/tools/`: `snap.py` (save a frame as PNG), `aetrace.py` (per-frame exposure, gain,
 frame duration, brightness, banding metric), `noise.py` and `tnoise.py` (spatial and temporal

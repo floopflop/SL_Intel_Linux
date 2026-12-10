@@ -1,0 +1,532 @@
+From 8148916ca99004644d593f6b245c27f07d18be9b Mon Sep 17 00:00:00 2001
+From: floopflop <floop@tuta.com>
+Date: Fri, 4 Dec 2026 23:16:25 -0500
+Subject: [PATCH 11/12] daemon: condition touchpad motion: adaptive low-pass,
+ settling, breaking, coast only flicks
+
+Three things made the pointer twitch where it matters, at touch-down, at
+lift-off and in slow, precise motion (all measured on a recording of the
+Surface Laptop 7's touchpad, 125 frames/s):
+
+- A contact that disappeared was carried on at its last velocity for
+  LiftGraceMs so that a flick keeps its momentum. On a deliberate stop the
+  last velocity is the centre of the blob being dragged along by the
+  leaving finger: in 10 of 16 lifts after pointing at a target the reported
+  position moved 0.5 to 1.3 mm after the finger had left.
+- The fitted centre creeps for about 200 ms after touch-down while the
+  fingertip flattens (0.2 mm typically, up to 0.7 mm), and jumps in the
+  last one or two frames before lift-off, when the signal has half
+  collapsed (0.26 mm typically, up to 1.6 mm).
+- The noise of a resting finger is 0.02 to 0.06 mm, but it was handled by a
+  per-frame deadband in the stabilizer plus a fixed exponential smoothing,
+  which turns slow motion into steps and lags fast motion by two frames.
+
+core::ContactFilter runs per contact, in millimetres, before the motion
+scaling:
+
+- [Touchpad] FilterMinCutoff, FilterBeta, FilterDerivativeCutoff: a 1 euro
+  filter, cutoff = FilterMinCutoff + FilterBeta * speed. It replaces
+  PositionSmoothing when set.
+- SettleMs, SettleSpeed: for SettleMs after touch-down, motion slower than
+  SettleSpeed is discarded.
+- BreakDrop, BreakSpeed: a contact slower than BreakSpeed whose signal is
+  more than BreakDrop below its maximum of the previous ten frames does not
+  move.
+- CoastMinSpeed: a disappeared contact is carried on only if it moved at
+  least this fast, measured from eight to three frames before the end, that
+  is before it started to break. Slower contacts rest where they were.
+
+Discarded motion goes into an offset, so the reported position never
+jumps when a stage lets go. Everything is off by default; with nothing
+configured the daemon behaves as before. The stages need the size of the
+touchpad and stay off without it.
+
+On the recording (pointer motion through a model of libinput's touchpad
+path, hysteresis 0.12 mm): lift-off after pointing 4.2 px typical and 18.7
+px at worst before, 0.0 and 1.3 px after; touch-down at worst 4.7 px
+before, 1.9 px after; unevenness of slow drags 0.56 before, 0.15 after;
+lag at more than 30 mm/s 17 ms before, 5 ms after. Scroll flicks (190 to
+480 mm/s) coast as before, slow scroll stops no longer creep.
+---
+ src/apps/daemon/touch.hpp           |  96 ++++++++++--
+ src/core/generic/config.hpp         |  30 ++++
+ src/core/generic/contact-filter.hpp | 218 ++++++++++++++++++++++++++++
+ src/core/linux/config-loader.hpp    |   8 +
+ 4 files changed, 338 insertions(+), 14 deletions(-)
+ create mode 100644 src/core/generic/contact-filter.hpp
+
+diff --git a/src/apps/daemon/touch.hpp b/src/apps/daemon/touch.hpp
+index 9e893dd..8b32232 100644
+--- a/src/apps/daemon/touch.hpp
++++ b/src/apps/daemon/touch.hpp
+@@ -9,6 +9,7 @@
+ #include <common/types.hpp>
+ #include <contacts/contact.hpp>
+ #include <core/generic/config.hpp>
++#include <core/generic/contact-filter.hpp>
+ #include <core/generic/device.hpp>
+ #include <ipts/samples/button.hpp>
+ 
+@@ -105,6 +106,15 @@ private:
+ 	f64 m_position_smoothing = 0;
+ 	std::map<usize, Vector2<f64>> m_smoothed {};
+ 
++	// Motion conditioning per contact (adaptive low-pass, settling after touch-down,
++	// no motion from a breaking contact, coasting for flicks only). When it is
++	// configured it replaces the exponential smoothing above, and the velocity a held
++	// contact continues with comes from it. It works in millimetres.
++	core::ContactFilterConfig m_filter_config {};
++	std::map<usize, core::ContactFilter> m_filters {};
++	f64 m_width_mm = 1;
++	f64 m_height_mm = 1;
++
+ 	// Last emitted sample per contact index, used to keep a contact that is being
+ 	// held by the lift grace period moving at its last velocity instead of freezing.
+ 	// A frozen tail reads as "fingers stopped" to libinput and kills flick momentum.
+@@ -170,6 +180,14 @@ public:
+ 			m_position_smoothing = config.touchpad_position_smoothing;
+ 			m_multi_finger_motion_scale = config.touchpad_multi_finger_motion_scale;
+ 			m_two_finger_motion_scale = config.touchpad_two_finger_motion_scale;
++
++			// The conditioning thinks in millimetres: without the size of the
++			// touchpad (width and height are centimetres) it stays off.
++			if (config.width > 0 && config.height > 0) {
++				m_filter_config = config.contact_filter();
++				m_width_mm = config.width * 10;
++				m_height_mm = config.height * 10;
++			}
+ 		}
+ 
+ 		const f64 diag = std::hypot(config.width, config.height);
+@@ -232,6 +250,7 @@ public:
+ 		if (m_blocked) {
+ 			this->lift_all();
+ 			m_smoothed.clear();
++			m_filters.clear();
+ 			m_motion.clear();
+ 			m_mscale.clear();
+ 		} else {
+@@ -296,6 +315,7 @@ public:
+ 		m_last.clear();
+ 		m_lift.clear();
+ 		m_smoothed.clear();
++		m_filters.clear();
+ 		m_motion.clear();
+ 		m_mscale.clear();
+ 		m_blocked = false;
+@@ -440,11 +460,16 @@ private:
+ 
+ 			contacts::Contact<f64> smoothed = contact;
+ 			if (!lift) {
+-				smoothed.mean = this->smooth(index, contact.mean);
++				if (m_filter_config.enabled())
++					smoothed.mean = this->condition(index, contact);
++				else
++					smoothed.mean = this->smooth(index, contact.mean);
++
+ 				smoothed.mean = this->scale_motion(index, smoothed.mean);
+ 				this->record_motion(index, smoothed);
+ 			} else {
+ 				m_smoothed.erase(index);
++				m_filters.erase(index);
+ 				m_motion.erase(index);
+ 				m_mscale.erase(index);
+ 			}
+@@ -467,6 +492,7 @@ private:
+ 		for (const usize &index : m_lift) {
+ 			this->lift_multitouch(index);
+ 			m_smoothed.erase(index);
++			m_filters.erase(index);
+ 			m_motion.erase(index);
+ 			m_mscale.erase(index);
+ 		}
+@@ -540,6 +566,42 @@ private:
+ 		return it->second;
+ 	}
+ 
++	/*!
++	 * Runs a contact through its motion conditioning (see core::ContactFilter),
++	 * which works in millimetres on the unscaled position.
++	 */
++	Vector2<f64> condition(const usize index, const contacts::Contact<f64> &contact)
++	{
++		auto it = m_filters.find(index);
++		if (it == m_filters.end())
++			it = m_filters.emplace(index, core::ContactFilter {m_filter_config}).first;
++
++		const f64 t = std::chrono::duration<f64>(m_now.time_since_epoch()).count();
++		const Vector2<f64> mm {contact.mean.x() * m_width_mm, contact.mean.y() * m_height_mm};
++		const Vector2<f64> out = it->second.update(mm, contact.strength, t);
++
++		return Vector2<f64> {out.x() / m_width_mm, out.y() / m_height_mm};
++	}
++
++	/*!
++	 * The factor that scale_motion applies to motion with the current number of fingers.
++	 */
++	[[nodiscard]] f64 motion_scale() const
++	{
++		/*
++		 * Two fingers (scroll, pinch) and three or more (swipes) can be
++		 * scaled separately; the two-finger scale falls back to the
++		 * multi-finger one when unset.
++		 */
++		f64 scale = 1.0;
++		if (m_current.size() == 2)
++			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
++		else if (m_current.size() >= 3)
++			scale = m_multi_finger_motion_scale;
++
++		return (scale > 0 && scale < 1) ? scale : 1.0;
++	}
++
+ 	/*!
+ 	 * Scales a contact's motion while two or more fingers are down. The scaled
+ 	 * motion is accumulated into a per-contact offset, so the reported position
+@@ -558,19 +620,7 @@ private:
+ 		const Vector2<f64> delta = mean - m.last;
+ 		m.last = mean;
+ 
+-		/*
+-		 * Two fingers (scroll, pinch) and three or more (swipes) can be
+-		 * scaled separately; the two-finger scale falls back to the
+-		 * multi-finger one when unset.
+-		 */
+-		f64 scale = 1.0;
+-		if (m_current.size() == 2)
+-			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
+-		else if (m_current.size() >= 3)
+-			scale = m_multi_finger_motion_scale;
+-
+-		if (scale > 0 && scale < 1)
+-			m.offset += delta * (scale - 1);
++		m.offset += delta * (this->motion_scale() - 1);
+ 
+ 		Vector2<f64> out = mean + m.offset;
+ 		out.x() = std::clamp(out.x(), 0.0, 1.0);
+@@ -583,6 +633,24 @@ private:
+ 	 */
+ 	void record_motion(const usize index, const contacts::Contact<f64> &contact)
+ 	{
++		/*
++		 * With the motion conditioning, the velocity for a held contact is the one
++		 * the filter measured before the contact started to break, and it is zero
++		 * unless the contact was a flick. It refers to the unscaled position, the
++		 * reported one moves by the motion scale of the current gesture.
++		 */
++		const auto filter = m_filters.find(index);
++		if (filter != m_filters.cend()) {
++			const Vector2<f64> v = filter->second.coast_velocity() * this->motion_scale();
++
++			m_motion[index] = Motion {
++				contact,
++				Vector2<f64> {v.x() / m_width_mm, v.y() / m_height_mm},
++				m_now,
++			};
++			return;
++		}
++
+ 		auto it = m_motion.find(index);
+ 		if (it == m_motion.end()) {
+ 			m_motion[index] = Motion {contact, Vector2<f64>::Zero(), m_now};
+diff --git a/src/core/generic/config.hpp b/src/core/generic/config.hpp
+index 3e04ba0..d919a90 100644
+--- a/src/core/generic/config.hpp
++++ b/src/core/generic/config.hpp
+@@ -3,6 +3,7 @@
+ #ifndef IPTSD_CORE_GENERIC_CONFIG_HPP
+ #define IPTSD_CORE_GENERIC_CONFIG_HPP
+ 
++#include "contact-filter.hpp"
+ #include "errors.hpp"
+ 
+ #include <common/error.hpp>
+@@ -40,6 +41,14 @@ public:
+ 	f64 touchpad_multi_finger_motion_scale = 1.0;
+ 	f64 touchpad_two_finger_motion_scale = -1.0;	/* < 0: same as MultiFingerMotionScale */
+ 	f64 touchpad_hysteresis_mm = 0.25;
++	f64 touchpad_filter_min_cutoff = 0;	/* Hz; <= 0: no adaptive low-pass */
++	f64 touchpad_filter_beta = 0;		/* Hz per mm/s */
++	f64 touchpad_filter_derivative_cutoff = 5;	/* Hz */
++	f64 touchpad_settle_ms = 0;
++	f64 touchpad_settle_speed = 0;		/* mm/s */
++	f64 touchpad_break_drop = 0;		/* fraction of the signal */
++	f64 touchpad_break_speed = 0;		/* mm/s */
++	f64 touchpad_coast_min_speed = 0;	/* mm/s */
+ 
+ 	// [Contacts]
+ 	std::string contacts_neutral = "mode";
+@@ -141,6 +150,27 @@ public:
+ 
+ 		return config;
+ 	}
++
++	/*!
++	 * Generates the configuration of the motion conditioning of touchpad contacts.
++	 *
++	 * @return A config object for @ref ContactFilter.
++	 */
++	[[nodiscard]] ContactFilterConfig contact_filter() const
++	{
++		ContactFilterConfig config {};
++
++		config.min_cutoff = this->touchpad_filter_min_cutoff;
++		config.beta = this->touchpad_filter_beta;
++		config.d_cutoff = this->touchpad_filter_derivative_cutoff;
++		config.settle_ms = this->touchpad_settle_ms;
++		config.settle_speed = this->touchpad_settle_speed;
++		config.break_drop = this->touchpad_break_drop;
++		config.break_speed = this->touchpad_break_speed;
++		config.coast_min_speed = this->touchpad_coast_min_speed;
++
++		return config;
++	}
+ };
+ 
+ } // namespace iptsd::core
+diff --git a/src/core/generic/contact-filter.hpp b/src/core/generic/contact-filter.hpp
+new file mode 100644
+index 0000000..d81dee6
+--- /dev/null
++++ b/src/core/generic/contact-filter.hpp
+@@ -0,0 +1,218 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef IPTSD_CORE_GENERIC_CONTACT_FILTER_HPP
++#define IPTSD_CORE_GENERIC_CONTACT_FILTER_HPP
++
++#include <common/types.hpp>
++
++#include <algorithm>
++#include <cmath>
++#include <deque>
++
++namespace iptsd::core {
++
++/*!
++ * Parameters of the motion conditioning of touchpad contacts.
++ *
++ * Lengths are millimetres, speeds mm/s. A stage whose first parameter is <= 0 is off.
++ */
++struct ContactFilterConfig {
++	// Speed-adaptive low-pass (the "1 euro filter"): cutoff = min_cutoff + beta * speed.
++	f64 min_cutoff = 0; // Hz, the cutoff of a resting finger
++	f64 beta = 0;       // Hz per mm/s
++	f64 d_cutoff = 5;   // Hz, cutoff of the speed estimate
++
++	// Settling: early in a contact, motion slower than a deliberate move is discarded.
++	f64 settle_ms = 0;
++	f64 settle_speed = 0;
++
++	// Breaking: a slow contact whose signal has dropped by this fraction does not move.
++	f64 break_drop = 0;
++	f64 break_speed = 0;
++
++	// A contact that disappears keeps moving only if it was at least this fast.
++	f64 coast_min_speed = 0;
++
++	[[nodiscard]] bool enabled() const
++	{
++		return min_cutoff > 0 || (settle_ms > 0 && settle_speed > 0) || break_drop > 0 ||
++		       coast_min_speed > 0;
++	}
++};
++
++/*!
++ * Conditions the position of one touchpad contact before it is reported.
++ *
++ * The fitted centre of a fingertip moves without the finger sliding: while the pad of the
++ * finger flattens after landing, and in the last frames before it leaves, when the blob has
++ * half collapsed. Both reach the pointer unless they are held back here. What is held back is
++ * collected in an offset, so the reported position stays continuous and nothing jumps when a
++ * stage lets go. The low-pass removes the sensor noise of a resting finger without lagging
++ * behind a moving one.
++ */
++class ContactFilter {
++private:
++	// Frames over which the raw speed is measured.
++	constexpr static usize SPEED_SPAN = 4;
++
++	// Frames whose strongest signal is the reference for a drop.
++	constexpr static usize SIGNAL_SPAN = 10;
++
++	// The coasting velocity is taken between this many frames before the last one ...
++	constexpr static usize COAST_FROM = 8;
++
++	// ... and this many, which leaves out the frames in which the contact was breaking.
++	constexpr static usize COAST_TO = 3;
++
++	struct Sample {
++		f64 t = 0;
++		Vector2<f64> pos = Vector2<f64>::Zero();
++	};
++
++private:
++	ContactFilterConfig m_config;
++
++	// Number of samples seen and the time of the first one.
++	usize m_count = 0;
++	f64 m_t0 = 0;
++
++	// The previous raw samples, signals and outputs (oldest first).
++	std::deque<Sample> m_raw {};
++	std::deque<f64> m_signal {};
++	std::deque<Sample> m_out {};
++
++	// The motion that has been held back so far.
++	Vector2<f64> m_offset = Vector2<f64>::Zero();
++
++	// State of the low-pass: last input, estimate, estimate of the velocity.
++	bool m_started = false;
++	f64 m_t = 0;
++	Vector2<f64> m_in = Vector2<f64>::Zero();
++	Vector2<f64> m_est = Vector2<f64>::Zero();
++	Vector2<f64> m_vel = Vector2<f64>::Zero();
++
++public:
++	ContactFilter(const ContactFilterConfig &config) : m_config {config} {};
++
++	/*!
++	 * Processes one sample of the contact.
++	 *
++	 * @param[in] raw The detected position in millimetres.
++	 * @param[in] strength The signal of the contact (any unit, only ratios are used).
++	 * @param[in] t The time of the sample in seconds.
++	 * @return The position to report, in millimetres.
++	 */
++	Vector2<f64> update(const Vector2<f64> &raw, const f64 strength, const f64 t)
++	{
++		const usize k = m_count++;
++
++		if (k == 0)
++			m_t0 = t;
++
++		// Speed of the raw position over the last few frames.
++		f64 speed = 0;
++		if (!m_raw.empty() && t > m_raw.front().t)
++			speed = (raw - m_raw.front().pos).norm() / (t - m_raw.front().t);
++
++		if (k > 0) {
++			const Vector2<f64> step = raw - m_raw.back().pos;
++
++			const bool settling = m_config.settle_ms > 0 && m_config.settle_speed > 0 &&
++			                      (t - m_t0) * 1000 < m_config.settle_ms;
++
++			if (settling) {
++				// The speed of the second sample is one noisy difference.
++				if (k < 2 || speed < m_config.settle_speed)
++					m_offset += step;
++			} else if (m_config.break_drop > 0 && speed < m_config.break_speed) {
++				const f64 reference =
++					*std::max_element(m_signal.cbegin(), m_signal.cend());
++
++				if (strength < (1 - m_config.break_drop) * reference)
++					m_offset += step;
++			}
++		}
++
++		m_raw.push_back(Sample {t, raw});
++		if (m_raw.size() > SPEED_SPAN)
++			m_raw.pop_front();
++
++		m_signal.push_back(strength);
++		if (m_signal.size() > SIGNAL_SPAN)
++			m_signal.pop_front();
++
++		const Vector2<f64> out = this->low_pass(raw - m_offset, t);
++
++		m_out.push_back(Sample {t, out});
++		if (m_out.size() > COAST_FROM)
++			m_out.pop_front();
++
++		return out;
++	}
++
++	/*!
++	 * The velocity with which the contact should continue after it has disappeared.
++	 *
++	 * It is measured before the last frames, in which a leaving finger drags the fitted
++	 * centre along, and it is zero unless the contact was moving like a flick: a finger
++	 * that stopped on its target must not be carried on.
++	 *
++	 * @return The velocity in mm/s.
++	 */
++	[[nodiscard]] Vector2<f64> coast_velocity() const
++	{
++		if (m_count <= COAST_FROM || m_out.size() < COAST_FROM)
++			return Vector2<f64>::Zero();
++
++		const Sample &from = m_out.front();
++		const Sample &to = m_out[m_out.size() - COAST_TO];
++
++		if (to.t <= from.t)
++			return Vector2<f64>::Zero();
++
++		const Vector2<f64> velocity = (to.pos - from.pos) / (to.t - from.t);
++
++		if (velocity.norm() < m_config.coast_min_speed)
++			return Vector2<f64>::Zero();
++
++		return velocity;
++	}
++
++private:
++	[[nodiscard]] static f64 alpha(const f64 cutoff, const f64 dt)
++	{
++		return 1.0 / (1.0 + 1.0 / (2 * M_PI * cutoff * dt));
++	}
++
++	/*!
++	 * 1 euro filter (Casiez, Roussel, Vogel 2012) on both axes, with one cutoff that
++	 * follows the speed of the contact rather than the speed along each axis.
++	 */
++	Vector2<f64> low_pass(const Vector2<f64> &in, const f64 t)
++	{
++		if (m_config.min_cutoff <= 0)
++			return in;
++
++		if (!m_started) {
++			m_started = true;
++			m_t = t;
++			m_in = in;
++			m_est = in;
++			m_vel.setZero();
++			return in;
++		}
++
++		const f64 dt = std::max(t - m_t, 1e-4);
++		m_t = t;
++
++		m_vel += alpha(m_config.d_cutoff, dt) * ((in - m_in) / dt - m_vel);
++		m_in = in;
++
++		m_est += alpha(m_config.min_cutoff + m_config.beta * m_vel.norm(), dt) * (in - m_est);
++		return m_est;
++	}
++};
++
++} // namespace iptsd::core
++
++#endif // IPTSD_CORE_GENERIC_CONTACT_FILTER_HPP
+diff --git a/src/core/linux/config-loader.hpp b/src/core/linux/config-loader.hpp
+index f8aa2ee..3f4004d 100644
+--- a/src/core/linux/config-loader.hpp
++++ b/src/core/linux/config-loader.hpp
+@@ -166,6 +166,14 @@ private:
+ 		this->get(ini, "Touchpad", "MultiFingerMotionScale", m_config.touchpad_multi_finger_motion_scale);
+ 		this->get(ini, "Touchpad", "TwoFingerMotionScale", m_config.touchpad_two_finger_motion_scale);
+ 		this->get(ini, "Touchpad", "HysteresisMm", m_config.touchpad_hysteresis_mm);
++		this->get(ini, "Touchpad", "FilterMinCutoff", m_config.touchpad_filter_min_cutoff);
++		this->get(ini, "Touchpad", "FilterBeta", m_config.touchpad_filter_beta);
++		this->get(ini, "Touchpad", "FilterDerivativeCutoff", m_config.touchpad_filter_derivative_cutoff);
++		this->get(ini, "Touchpad", "SettleMs", m_config.touchpad_settle_ms);
++		this->get(ini, "Touchpad", "SettleSpeed", m_config.touchpad_settle_speed);
++		this->get(ini, "Touchpad", "BreakDrop", m_config.touchpad_break_drop);
++		this->get(ini, "Touchpad", "BreakSpeed", m_config.touchpad_break_speed);
++		this->get(ini, "Touchpad", "CoastMinSpeed", m_config.touchpad_coast_min_speed);
+ 
+ 		this->get(ini, "Contacts", "Neutral", m_config.contacts_neutral);
+ 		this->get(ini, "Contacts", "NeutralValue", m_config.contacts_neutral_value);
+-- 
+2.56.1
+

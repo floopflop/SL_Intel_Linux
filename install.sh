@@ -230,6 +230,9 @@ iptsd_needs_build() {
   local b=$D/iptsd/src/build
   [ -x "$b/src/iptsd" ] || return 0
   iptsd_tree_meson_matches "$b" || return 0
+  # a patch or the build script newer than the binary: a git pull brought changes that are not built yet
+  # (the new configuration with an old binary would be worse than either alone)
+  [ -z "$(find "$D/iptsd/patches" "$D/iptsd/build.sh" -newer "$b/src/iptsd" -print -quit 2>/dev/null)" ] || return 0
   [ -n "$(iptsd_dynamic_deps "$b/src/iptsd")" ]
 }
 cmd_iptsd() {
