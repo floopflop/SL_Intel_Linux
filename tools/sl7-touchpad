@@ -1,0 +1,268 @@
+#!/usr/bin/python3 -I
+"""Choose how the Surface Laptop 7's haptic touchpad clicks: how hard to press, and how strong the tick is.
+
+    sl7-touchpad                        adjust both with single keys, feeling each change on the pad
+    sl7-touchpad show                   the current settings
+    sl7-touchpad click light            light (110 g), medium (150 g, what the pad does by itself), firm (190 g)
+    sl7-touchpad click 125              or any weight from 80 to 210 g
+    sl7-touchpad haptic low             off, low, normal, high, max, or 0 to 100
+    sl7-touchpad adaptive off           the same weight whatever is on the pad (default: on)
+    sl7-touchpad reset                  back to the defaults of this repository
+
+No sudo: the settings go to /etc/iptsd.d/99-zz-touchpad-settings.conf, which `sudo ./install.sh iptsd` makes
+writable for the wheel group, and iptsd applies them while it runs: within a second during a touch, otherwise at
+the next touch. They hold across reboots.
+
+Adaptive is what Windows does on this pad: a press needs more force with two fingers and more again with
+three, a held click lets go only at a light touch (at rest) or when the finger lifts (while dragging), and a
+finger that is moving fast, or several moving fingers, do not click at all.
+
+How it works: docs/engineering-log.md, 2026-12-11. For experiments on the raw device: tools/haptic.py.
+"""
+import os
+import re
+import subprocess
+import sys
+
+CONFIG_DIR = os.environ.get("SL7_TOUCHPAD_CONFIG_DIR", "/etc/iptsd.d")     # another directory: for tests
+SETTINGS = os.path.join(CONFIG_DIR, "99-zz-touchpad-settings.conf")
+KEYS = ("ClickForce", "ClickAdaptive", "HapticIntensity")
+CLICK = {"light": 110, "medium": 150, "firm": 190}
+HAPTIC = {"off": 0, "low": 25, "normal": 50, "high": 75, "max": 100}
+CLICK_RANGE = (80, 210)
+PAD_HAPTIC = 50                       # what the firmware uses when nobody sets it
+
+
+def touchpad_keys(path):
+    """The [Touchpad] keys of one configuration file that this tool is about."""
+    found, section = {}, None
+    try:
+        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        line = line.strip()
+        if line.startswith("["):
+            section = line.strip("[]").strip()
+        elif section == "Touchpad" and not line.startswith(("#", ";")):
+            m = re.match(r"(\w+)\s*=\s*([^;#]*)", line)
+            if m and m.group(1) in KEYS:
+                found[m.group(1)] = m.group(2).strip()
+    return found
+
+
+def load():
+    """(what holds now, what this tool has set): iptsd reads the directory in the order of the file names."""
+    merged = {}
+    try:
+        names = sorted(os.listdir(CONFIG_DIR))
+    except OSError:
+        names = []
+    for name in names:
+        merged.update(touchpad_keys(os.path.join(CONFIG_DIR, name)))
+    return merged, touchpad_keys(SETTINGS)
+
+
+def number(text, default):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return default
+
+
+def state(merged):
+    force = number(merged.get("ClickForce"), 0)
+    adaptive = str(merged.get("ClickAdaptive", "true")).lower() not in ("false", "0", "no", "off")
+    haptic = number(merged.get("HapticIntensity"), -1)
+    return force, adaptive, haptic
+
+
+def name_of(value, names):
+    for name, v in names.items():
+        if v == value:
+            return name
+    return ""
+
+
+def describe(merged):
+    force, adaptive, haptic = state(merged)
+    if force > 0:
+        click = f"{force:.0f} g  {name_of(force, CLICK)}".rstrip()
+    else:
+        click = "150 g  medium (the pad's own, not set)"
+    if haptic >= 0:
+        tick = f"{haptic:.0f}  {name_of(haptic, HAPTIC)}".rstrip()
+    else:
+        tick = f"{PAD_HAPTIC}  normal (the pad's own, not set)"
+    return click, tick, ("on" if adaptive else "off") if force > 0 else "off (needs a click weight)"
+
+
+def save(own):
+    lines = ["# Written by sl7-touchpad; iptsd applies changes to this file while it runs.", "[Touchpad]"]
+    lines += [f"{key} = {own[key]}" for key in KEYS if key in own]
+    data = ("\n".join(lines) + "\n").encode()
+    try:
+        fd = os.open(SETTINGS, os.O_WRONLY)             # in place: the directory belongs to root
+    except FileNotFoundError:
+        sys.exit(f"{SETTINGS} does not exist yet. Run once:  sudo ~/SL_Intel_Linux/install.sh iptsd")
+    except PermissionError:
+        sys.exit(f"{SETTINGS} is not writable for you (it is for the wheel group).\n"
+                 f"Run this command with sudo, or once:  sudo ~/SL_Intel_Linux/install.sh iptsd")
+    try:
+        os.pwrite(fd, data, 0)
+        os.ftruncate(fd, len(data))
+    finally:
+        os.close(fd)
+
+
+def set_click(own, value):
+    lo, hi = CLICK_RANGE
+    own["ClickForce"] = str(int(min(max(round(value), lo), hi)))
+
+
+def set_haptic(own, value):
+    own["HapticIntensity"] = str(int(min(max(round(value), 0), 100)))
+
+
+def daemon_notes():
+    """Things that would keep a setting from doing anything."""
+    notes = []
+    try:
+        with open("/usr/local/bin/iptsd", "rb") as f:
+            if b"ClickForce" not in f.read():
+                notes.append("the installed iptsd is older than these settings: sudo ~/SL_Intel_Linux/install.sh iptsd")
+    except OSError:
+        notes.append("iptsd is not installed: sudo ~/SL_Intel_Linux/install.sh iptsd")
+    try:
+        units = subprocess.run(["systemctl", "list-units", "--plain", "--no-legend", "--state=running", "iptsd@*.service"],
+                               capture_output=True, text=True, timeout=5).stdout.split()
+        if not units:
+            notes.append("iptsd is not running, so nothing applies the settings")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return notes
+
+
+def show():
+    merged, own = load()
+    click, tick, adaptive = describe(merged)
+    print(f"click weight   {click}")
+    print(f"feedback       {tick}")
+    print(f"adaptive       {adaptive}")
+    if not own:
+        print("(the defaults; nothing chosen with sl7-touchpad)")
+    for note in daemon_notes():
+        print("note:", note)
+
+
+def one_line():
+    force, adaptive, haptic = state(load()[0])
+    click = f"{force:.0f} g {'adaptive' if adaptive else 'fixed'}" if force > 0 else "the pad's own (150 g)"
+    tick = f"{haptic:.0f}" if haptic >= 0 else f"the pad's own ({PAD_HAPTIC})"
+    print(f"{click}, feedback {tick}")
+
+
+def interactive():
+    import termios
+    import tty
+
+    for note in daemon_notes():
+        print("note:", note)
+    print("Touchpad click. Each change applies within a second: press the pad to feel it.\n")
+    rows = 0
+
+    def draw():
+        nonlocal rows
+        merged, _ = load()
+        click, tick, adaptive = describe(merged)
+        out = [
+            f"  click weight   {click:<40}",
+            "                 1 light   2 medium   3 firm     - lighter   + firmer  (5 g)",
+            f"  feedback       {tick:<40}",
+            "                 o off   l low   n normal   h high   m max     < weaker   > stronger",
+            f"  adaptive       {adaptive:<40}",
+            "                 a  more force with more fingers, easy hold while dragging: on / off",
+            "",
+            "  r reset to defaults     q quit",
+        ]
+        if rows:
+            sys.stdout.write(f"\x1b[{rows}A")
+        sys.stdout.write("".join(f"\r\x1b[K{line}\n" for line in out))
+        sys.stdout.flush()
+        rows = len(out)
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        while True:
+            draw()
+            key = sys.stdin.read(1)
+            merged, own = load()
+            force, adaptive, haptic = state(merged)
+            force = force if force > 0 else 150
+            haptic = haptic if haptic >= 0 else PAD_HAPTIC
+            if key in ("q", "\x1b", "\x04", ""):
+                break
+            elif key in "123":
+                set_click(own, (110, 150, 190)[int(key) - 1])
+            elif key in "-_":
+                set_click(own, force - 5)
+            elif key in "+=":
+                set_click(own, force + 5)
+            elif key.lower() in "olnhm":
+                set_haptic(own, dict(o=0, l=25, n=50, h=75, m=100)[key.lower()])
+            elif key in "<,":
+                set_haptic(own, haptic - 5)
+            elif key in ">.":
+                set_haptic(own, haptic + 5)
+            elif key.lower() == "a":
+                if "ClickForce" not in merged:
+                    set_click(own, 150)
+                own["ClickAdaptive"] = "false" if adaptive else "true"
+            elif key.lower() == "r":
+                own = {}
+            else:
+                continue
+            save(own)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def main(argv):
+    if not argv:
+        return interactive() if sys.stdin.isatty() and sys.stdout.isatty() else show()
+    cmd, args = argv[0], argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    if cmd == "show":
+        return one_line() if args == ["--line"] else show()
+
+    merged, own = load()
+    if cmd == "reset" and not args:
+        own = {}
+    elif cmd == "click" and len(args) == 1:
+        value = CLICK.get(args[0].lower(), number(args[0], None))
+        if value is None or not CLICK_RANGE[0] <= value <= CLICK_RANGE[1]:
+            sys.exit(f"click: light, medium, firm, or {CLICK_RANGE[0]} to {CLICK_RANGE[1]} (grams)")
+        set_click(own, value)
+    elif cmd in ("haptic", "feedback") and len(args) == 1:
+        value = HAPTIC.get(args[0].lower(), number(args[0], None))
+        if value is None or not 0 <= value <= 100:
+            sys.exit("haptic: off, low, normal, high, max, or 0 to 100")
+        set_haptic(own, value)
+    elif cmd == "adaptive" and len(args) == 1 and args[0].lower() in ("on", "off"):
+        if "ClickForce" not in merged:
+            set_click(own, 150)                         # adaptive thresholds need a weight to start from
+        own["ClickAdaptive"] = "true" if args[0].lower() == "on" else "false"
+    else:
+        sys.exit(__doc__.strip())
+    save(own)
+    show()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

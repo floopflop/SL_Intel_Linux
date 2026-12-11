@@ -12,6 +12,7 @@ command -v dracut >/dev/null && dracut --regenerate-all --force   # the modules-
 systemctl disable iptsd-resume.service surface-laptop-7-intel-dkms.service 2>/dev/null; rmdir /etc/systemd/system/dkms.service.d 2>/dev/null; systemctl daemon-reload; udevadm control --reload
 command -v grubby >/dev/null && grubby --update-kernel=ALL --remove-args="acpi_mask_gpe=0xAB"
 [ -d "$D/iptsd/src/build" ] && ninja -C "$D/iptsd/src/build" uninstall >/dev/null 2>&1
+rm -f /usr/local/bin/sl7-touchpad /etc/iptsd.d/99-zz-touchpad-settings.conf; rmdir /etc/iptsd.d 2>/dev/null
 rm -f /usr/share/libcamera/ipa/simple/ov02c10.yaml
 if command -v dnf >/dev/null; then for n in libcamera libcamera-ipa libcamera-tools vte291 vte291-gtk4 vte-profile; do dnf versionlock delete $n >/dev/null 2>&1; done; echo "run: dnf distro-sync 'libcamera*' 'vte291*' vte-profile   to return to the distribution's libcamera and vte"; fi
 echo "removed; reboot to go back to the distribution's modules"

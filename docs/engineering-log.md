@@ -1391,3 +1391,141 @@ Not done: a second microphone position, anything above -18 dBFS in the midrange,
 plans are in `captures/audio-20261210/` (not in the repository).
 Result: user, Dec 10, after listening with the full bass lift: "Sounds better. I think we're at the limit of
 the hardware."
+
+## 2026-12-10 night: the haptic press is "a bit stiff"; the click force cannot be set, the tick strength can
+
+Request: lighten the press of the haptic touchpad a little.
+What decides a click: the pad's firmware. iptsd gets the button as a bit in one of the firmware's button
+reports and the firmware plays the haptic tick itself, also in the raw heat-map mode iptsd puts it in.
+The pad's report descriptor (readable in sysfs) has the two settings Windows documents for haptic
+touchpads, both feature reports in the Precision Touchpad collection: report 136, Button Press Threshold
+(Digitizer page, usage 0xB0), logical 1 to 3, physical 110 to 190 g, two bits; report 135, Haptic Intensity
+(Haptics page, usage 0x23), 0 to 100. Microsoft's haptics guide: the lowest step is the lightest, a device
+that has been told nothing uses a default of its own, and Windows sends both at enumeration and after a
+reset. Nothing on Linux sent either. Kernel 7.3.8 has CONFIG_HID_HAPTIC, but hid-multitouch only drives
+pads with host-triggered feedback (auto and manual trigger reports), which this one does not have.
+
+First attempt, a root tool on the hidraw node: set report 136 to 1. The pad acknowledged it (the QuickSPI
+driver waits for SET_FEATURE_RESPONSE and would have returned a timeout otherwise; nothing in the kernel
+log), the value read back as 2, and the user felt no change.
+Why, from Microsoft's driver pack: Windows does not use the firmware's Precision Touchpad collection at
+all. `SurfaceTouchPadProcessorUpdate.inf` registers `TouchPenProcessor0C9F.dll` (19.7 MB) as
+`Heat\SoftwareProcessor` on the pad's heat-map collection: Windows runs the pad in the same raw mode as
+iptsd, and that processor has its own click logic. Its strings name it: ClickLogic, AdaptiveClickThresholds,
+"Click Press Threshold" and "Click Release Threshold", six force channels and a total force, press-force
+and threshold histograms in grams from under 50 to over 600, five haptic intensity levels, a handler
+`HandleTouchpadFeatureSetGet`, and a command channel to the firmware ("Cnm") whose report is chosen by
+buffer length, which matches the pad's vendor feature reports 41 to 45 (15 to 510 bytes).
+
+Second attempt, a prompted probe run by the user (transcript in captures/, not in the repository):
+- raw mode, strength 100 and then 10: the tick was clearly weaker. The setting works.
+- native mode (iptsd stopped), click force 3 and then 1: no difference in the force needed. Back in raw
+  mode: no difference either. The setting does nothing in either mode.
+- reads are worthless. Report 135 answered 0x32 (50) every time, also right after 100 and 10 had been set
+  and felt. Report 136 answered 0x32, 0x15 and 0x00 at different moments, which are the bytes other
+  reports had just returned (135 holds 0x32, 130 and 131 hold 0x15): the firmware does not fill the
+  answer. Report 96 likewise ends in the bytes of the metadata report read earlier. The first tool's
+  "was 2, now 2" was a masked leftover byte and meant nothing.
+The dump of all feature reports gives no readable threshold: the vendor reports (9, 17, 95, 96, 102)
+hold opaque bytes. None of them was written to.
+
+Result:
+- iptsd patch 0013 adds `[Touchpad] HapticIntensity`, sent after the mode switch at every start, limited
+  to the descriptor's range, never fatal, no read-back. A first version also had `ClickForce` and logged
+  the previous values; both were removed after the probe. Tested with a fake HID device against the pad's
+  real descriptor (report 135 with the right value, clamping) and by a full rebuild of all 13 patches.
+- `tools/haptic.py N` sets the strength live for trying values. The configuration leaves
+  `HapticIntensity` commented out until a value is chosen.
+- The click force stays the firmware's. Changing it would mean doing what Windows does: find the firmware
+  commands the processor uses (its thresholds, or host-triggered clicks with the firmware's own click
+  switched off) in a 19.7 MB binary, and send vendor commands to a firmware that cannot be read back.
+  Not started.
+Lessons: a setting in a report descriptor is a claim, not a behaviour, and on this firmware neither is a
+read; ask the finger. And look at what the other operating system actually loads before assuming it uses
+the standard path: the same raw mode that made iptsd necessary also moved the click logic to the host.
+
+## 2026-12-11: the click force after all: the firmware takes its thresholds from the host; the adaptive logic of Windows ported; `sl7-touchpad`
+
+Request, after the dead end above: reverse engineer Microsoft's processor and get control of the click
+force. Then, once a fixed force worked: the same adaptive behaviour as Windows, and an easy tool for
+click weight and haptic strength.
+
+How it was read: `TouchPenProcessor0C9F.dll` from the driver pack (PE32+, 19.7 MB, no symbols), with
+capstone and pefile from a Python venv and a handful of scripts (strings and cross-references, an
+annotated linear listing of the click-logic module). The names come from the binary's own TraceLogging
+event descriptors, which sit three bytes before each name and are what the code references. Ghidra was
+not used. Nothing of Microsoft's is in the repository; the scripts and listings stay in `~/.cache`.
+
+What Windows does. The processor does not decide clicks. It picks a press and a release threshold in
+grams for what is on the pad and sends them to the firmware whenever they or its palm state change, in
+the vendor feature report with usage 0xFF00:0xC9 (report 9 here, 63 bytes):
+`8E A8 <press u16> <release u16> <gesture flag> <palm state>`. 0x8E marks host feedback, 0xA8 is the
+command. The firmware compares its own force measurement with them, moves the button and plays the tick.
+Every frame carries the firmware's side of this in a report of type 0x96 (48 bytes): force in grams,
+six force sensors as floats, the button, and the press and release thresholds it is using. In the
+recording of Dec 4 that block says 150/95 throughout, and the button went down at 157 g and up at 89 g:
+150/95 is what the firmware uses when nobody tells it anything.
+The table (press/release in grams, for the three levels of the Windows setting, registry
+`TouchpadForcesensitivity`): one finger 110/55, 150/95, 190/135; two fingers 160/87, 200/127, 240/167;
+three and more 310/201, 350/227, 390/253; click held with the finger at rest 110/20, 150/20, 190/20;
+click held and dragging: release 0; two-finger drag 160/55, 200/95, 240/135; one finger moving fast, or
+several fingers moving: 32767 (no click); only a palm: 32766. The situations come from small state
+machines: a drag is a click plus more than 5 mm of travel, "at rest" is under 5 mm/s and "dragging" over
+8 mm/s; fast one-finger motion starts above 20 mm/s after 5 mm and ends under 8 mm/s or when the speed
+falls to 0.6 of its mean over 15 frames for 3 frames; several fingers count as moving when all travelled
+5 mm. On top: a release threshold that follows the force when a finger is added during a press, and a
+press threshold raised by a third of the force that built up while clicks were blocked. A fourth
+detector (two fingers moving in parallel, which would set the gesture flag) is off by default.
+
+First test on the pad (user, `sudo tools/haptic.py click 110` and `click 190`): "The clicks feel
+different and I like the lighter setting."
+
+The port: `core::ClickLogic` in iptsd (patch 0013, which replaces the HapticIntensity-only version of
+the night before). Inputs are iptsd's own contacts and the 0x96 block, which the parser now hands out.
+`[Touchpad] ClickForce` (grams for one finger; 110, 150, 190 are the Windows levels, 80 to 210 accepted
+by continuing the table in a straight line), `ClickAdaptive` (default true), `HapticIntensity`. The
+thresholds go out from a thread of their own, newest only, so frames never wait for a feature report;
+on stop the one-finger pair is put back. The three settings are applied again when a configuration
+file changes (looked at about once a second while frames come in, and on the first frame after a
+pause). Different from Windows: the contacts and the palm verdict are iptsd's, not Microsoft's; the
+accessibility-mode rows of the table are not ported; the gesture flag is always 0.
+
+Checks, all without the pad:
+- A Python transcription of the disassembly is the reference. The C++ port against it on the Dec 4
+  recording (13,330 frames; 215 messages) at all three levels: no difference in situation or message.
+- The same on random pad situations (fingers, palms, speeds, forces, button; 6 seeds of 200,000 frames at
+  7 levels from 80 to 210 g, every row of the table reached): no difference in 8.4 million frames.
+- iptsd's real runner and application over the recording with a stand-in device that records feature
+  reports, while the configuration changes: 16 checks (first message before the first frame, blocking and
+  unblocking, a new force and strength within 128 frames, switching off puts 150/95 and 50 back, fixed
+  mode never blocks, plain thresholds left on stop).
+- The same with the real `sl7-touchpad` changing the settings file during the run: 9 checks.
+- That test found a bug: file times in libstdc++ count from the year 2174 and are negative today, and
+  "newest" started at 0, so no change was ever noticed.
+- Full rebuild from the 13 patches; contact output of `iptsd-replay` on the recording unchanged.
+Not checked: the reference against Windows on this hardware. The reference is one reading of a
+disassembly; two models that agree can share its errors.
+
+On the pad, after `sudo ./install.sh iptsd` (Dec 11, 10:22). User: "Click behavior and the tool are all
+great. I can't tell if the pointer behavior has changed." From the journal of that run:
+- the firmware's own report follows what is sent: "The firmware reports click thresholds of 110 g (press)
+  and 55 g (release)", and 150/95 a quarter of a second after the tool chose medium.
+- a feature report is quick: the log lines before and after sending thresholds, or thresholds and
+  strength, carry the same millisecond; and the 32 frames counted after each of six setting changes took
+  254 to 255 ms, which is the 8 ms schedule. No warnings.
+Whether the pointer path changed: patches 0001 to 0012 and the libinput quirks are untouched, the
+installed configuration differs from the committed one in the two click lines only, patch 0013 rewrites
+two existing lines (the runner keeps the configuration it passes on; the parser's test for the button
+report became an else-if), no file of the daemon's own output code is in it, and `iptsd-replay` with the
+installed build and configuration gives the same 13,328 lines (contacts, conditioned positions, lift
+velocities) as the build from before the click work. Not measured: the pointer's output on the live pad
+while threshold messages go out, which they do when a finger starts and stops moving fast.
+
+`sl7-touchpad` (installed to /usr/local/bin by `install.sh iptsd`): `click light|medium|firm|<grams>`,
+`haptic off|low|normal|high|max|<0..100>`, `adaptive on|off`, `reset`, `show`; with no arguments a
+single-key screen to adjust while pressing the pad. It writes `/etc/iptsd.d/99-zz-touchpad-settings.conf`
+in place (root:wheel, 664; read after the repository's file), so no sudo and no restart. The
+repository's default is ClickForce 110, adaptive, HapticIntensity unset. `tools/haptic.py` stays as the
+root tool that talks to the device directly.
+Lesson: the setting that a descriptor advertises and the firmware ignores (110, 150, 190 g) was a true
+description of the feature and a false description of the interface; the numbers were the lead.

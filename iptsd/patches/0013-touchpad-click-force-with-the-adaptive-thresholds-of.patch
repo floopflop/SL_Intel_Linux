@@ -1,0 +1,1579 @@
+From ac2ed3475c6021e755fcbc05ff5ffe64e06848ab Mon Sep 17 00:00:00 2001
+From: floopflop <floop@tuta.com>
+Date: Fri, 11 Dec 2026 10:15:13 -0500
+Subject: [PATCH 13/13] touchpad: click force with the adaptive thresholds of
+ Windows, haptic intensity
+
+A haptic touchpad's firmware decides when a press becomes a click and plays
+the feedback itself. What the host can set, and nothing on Linux did:
+
+The click thresholds, in grams: the force above which the button goes down
+and below which it comes up again. The firmware takes them through the
+host feedback report (vendor page 0xFF00, usage 0xC9; 63 bytes) as the
+message
+
+  8E A8  press (u16)  release (u16)  gesture flag  palm state
+
+On Windows the touch processor that runs on the host sends this whenever
+its thresholds change, and they change with what is on the pad. That logic
+is ported here as core::ClickLogic, from the processor of the Surface
+Laptop 7 pad (045E:0C9F), with its table and constants:
+
+  one finger                    110/55   150/95   190/135 g
+  two fingers                   160/87   200/127  240/167
+  three and more                310/201  350/227  390/253
+  drag, finger at rest          release 20 g
+  drag, finger moving           release 0: only lifting ends it
+  drag with two fingers         160/55   200/95   240/135
+  one finger moving fast        no click (press 32767)
+  several fingers moving        no click (press 32767)
+  only a palm                   no click (press 32766)
+
+plus a release that follows the force when a finger is added during a
+press, and a press threshold that is raised by a third of the force that
+built up while clicks were blocked. The three columns are the levels of
+the Windows setting. The two-finger scroll flag of the message is always
+zero, as it is on Windows unless a detector that is off by default is
+switched on.
+
+The inputs are the contacts of the frame and the pad's own force report
+(report type 0x96 of a frame: force in grams, button state, and the
+thresholds the firmware is using), which the parser now hands out as
+ipts::samples::Click.
+
+[Touchpad] ClickForce: the press threshold for one finger in grams; 110,
+150 and 190 are the Windows levels, values between and a little outside
+(80 to 210) blend or continue the table. Unset: nothing is sent.
+[Touchpad] ClickAdaptive (default true): false keeps the one-finger pair
+at all times.
+[Touchpad] HapticIntensity: the strength of the feedback, a HID feature
+report (Haptics page, usage 0x23), 0 to 100 on this pad.
+
+The thresholds are sent from a thread of their own, newest only: a feature
+report is a round trip to the device and the frames must not wait for it.
+On stop the one-finger pair is put back, so the pad is never left with
+blocked clicks.
+
+The three settings are applied again when a configuration file changes,
+looked at about once a second while frames come in and on the first frame
+after a pause, so they can be changed without restarting the daemon.
+Everything else in the configuration still needs a restart.
+
+Nothing is read back: the pad answers reads of these reports with defaults
+or leftover bytes. Not used: the standard Button Press Threshold report
+(Digitizer page, usage 0xB0), which the same pad acknowledges and ignores.
+
+iptsd-replay prints the click state of each frame and the messages the
+logic would send.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ etc/iptsd.conf                   |  22 ++
+ src/apps/replay/main.cpp         |  17 +
+ src/core/generic/application.hpp | 113 ++++++
+ src/core/generic/click-logic.hpp | 600 +++++++++++++++++++++++++++++++
+ src/core/generic/config.hpp      |   3 +
+ src/core/linux/config-loader.hpp |  37 ++
+ src/core/linux/runner.hpp        | 249 ++++++++++++-
+ src/ipts/descriptor.hpp          |  20 ++
+ src/ipts/device.hpp              |  79 ++++
+ src/ipts/parser.hpp              |  22 +-
+ src/ipts/protocol/descriptor.hpp |  31 ++
+ src/ipts/samples/click.hpp       |  29 ++
+ 12 files changed, 1220 insertions(+), 2 deletions(-)
+ create mode 100644 src/core/generic/click-logic.hpp
+ create mode 100644 src/ipts/samples/click.hpp
+
+diff --git a/etc/iptsd.conf b/etc/iptsd.conf
+index 259f4f2..327f4ac 100644
+--- a/etc/iptsd.conf
++++ b/etc/iptsd.conf
+@@ -54,6 +54,28 @@
+ ##
+ # ButtonDebounceMs = 25
+ 
++##
++## Haptic touchpads: the force in grams that a click with one finger takes. The firmware decides
++## the click; 110, 150 and 190 are the three levels of the Windows setting, values in between
++## blend them. Left at 0 the firmware keeps its own thresholds.
++## This and the two settings below are read again while the daemon runs when a configuration
++## file changes.
++##
++# ClickForce = 0
++
++##
++## Haptic touchpads: whether the click force follows the situation on the pad as it does on
++## Windows (heavier with more fingers, no clicks while scrolling or moving fast, a held button
++## is kept during a drag), or stays at ClickForce always.
++##
++# ClickAdaptive = true
++
++##
++## Haptic touchpads: the strength of the feedback that the device plays for a click, from
++## 0 (none) to the device's maximum (usually 100). Left at -1 the firmware keeps its own.
++##
++# HapticIntensity = -1
++
+ [Contacts]
+ ##
+ ## How the neutral value of the heatmap will be determined.
+diff --git a/src/apps/replay/main.cpp b/src/apps/replay/main.cpp
+index 211dedd..222a5d4 100644
+--- a/src/apps/replay/main.cpp
++++ b/src/apps/replay/main.cpp
+@@ -27,6 +27,7 @@
+ #include <ipts/samples/touch.hpp>
+ #include <exception>
+ #include <filesystem>
++#include <optional>
+ #include <vector>
+ 
+ namespace iptsd::apps::replay {
+@@ -92,6 +93,22 @@ public:
+ 		return static_cast<f64>(m_raw_frame) * 8.0;
+ 	}
+ 
++	// Haptic touchpads: what the pad said about its button in this frame, the situation the
++	// click logic saw, and the thresholds it wants sent ("s": press, release, flag, palm).
++	void on_click(const ipts::samples::Click &click,
++		      const std::optional<core::ClickThresholds> &thresholds) override
++	{
++		std::printf("{\"k\":%zu,\"force\":%d,\"btn\":%d,\"fw\":[%u,%u],\"key\":%u", m_frame - 1,
++			    click.force, click.pressed ? 1 : 0, click.press_threshold,
++			    click.release_threshold, m_click.key());
++
++		if (thresholds.has_value())
++			std::printf(",\"s\":[%u,%u,%u,%u]", thresholds->press, thresholds->release,
++				    thresholds->gesture, thresholds->palm);
++
++		std::printf("}\n");
++	}
++
+ 	void on_touch(const std::vector<contacts::Contact<f64>> &contacts) override
+ 	{
+ 		const f64 now_ms = this->frame_time_ms();
+diff --git a/src/core/generic/application.hpp b/src/core/generic/application.hpp
+index cc93297..1862808 100644
+--- a/src/core/generic/application.hpp
++++ b/src/core/generic/application.hpp
+@@ -3,6 +3,7 @@
+ #ifndef IPTSD_CORE_GENERIC_APPLICATION_HPP
+ #define IPTSD_CORE_GENERIC_APPLICATION_HPP
+ 
++#include "click-logic.hpp"
+ #include "config.hpp"
+ #include "device.hpp"
+ #include "dft.hpp"
+@@ -14,14 +15,18 @@
+ #include <contacts/finder.hpp>
+ #include <ipts/parser.hpp>
+ #include <ipts/samples/button.hpp>
++#include <ipts/samples/click.hpp>
+ #include <ipts/samples/dft.hpp>
+ #include <ipts/samples/stylus.hpp>
+ #include <ipts/samples/touch.hpp>
+ 
+ #include <spdlog/spdlog.h>
+ 
++#include <algorithm>
+ #include <functional>
+ #include <chrono>
++#include <optional>
++#include <utility>
+ #include <vector>
+ 
+ namespace iptsd::core {
+@@ -85,6 +90,16 @@ protected:
+ 	 */
+ 	DftStylus m_dft;
+ 
++	/*
++	 * Haptic touchpads: the click thresholds for the situation on the pad, and what the
++	 * device last said about its button.
++	 */
++	ClickLogic m_click {};
++	std::vector<ClickFinger> m_click_fingers {};
++	std::optional<ClickThresholds> m_click_pending = std::nullopt;
++	std::optional<ipts::samples::Click> m_click_state = std::nullopt;
++	f64 m_click_last_ms = 0;
++
+ public:
+ 	Application(const Config &config, const DeviceInfo &info)
+ 		: m_config {config},
+@@ -99,6 +114,9 @@ public:
+ 		m_parser.on_stylus = [&](const auto &data) { this->process_stylus(data); };
+ 		m_parser.on_dft = [&](const auto &data) { this->process_dft(data); };
+ 		m_parser.on_button = [&](const auto &data) { this->process_button(data); };
++		m_parser.on_click = [&](const auto &data) { this->process_click(data); };
++
++		this->configure_click(config);
+ 	}
+ 
+ 	virtual ~Application() = default;
+@@ -123,6 +141,38 @@ public:
+ 		this->on_button_report(data);
+ 	}
+ 
++	/*!
++	 * Applies the click settings of a configuration. They can change while the application runs.
++	 *
++	 * @param[in] config The configuration to take ClickForce and ClickAdaptive from.
++	 */
++	void configure_click(const Config &config)
++	{
++		m_config.touchpad_click_force = config.touchpad_click_force;
++		m_config.touchpad_click_adaptive = config.touchpad_click_adaptive;
++
++		// 110, 150 and 190 g for one finger are the three levels of the click logic.
++		m_click.configure((config.touchpad_click_force - 110.0) / 40.0,
++				  config.touchpad_click_adaptive);
++	}
++
++	/*!
++	 * The click thresholds that have to be sent to the device, if there are any.
++	 * They are handed out once.
++	 */
++	[[nodiscard]] std::optional<ClickThresholds> take_click_thresholds()
++	{
++		return std::exchange(m_click_pending, std::nullopt);
++	}
++
++	/*!
++	 * What the device last said about its button, if it says anything.
++	 */
++	[[nodiscard]] const std::optional<ipts::samples::Click> &click_state() const
++	{
++		return m_click_state;
++	}
++
+ 	/*!
+ 	 * For running application specific code after the runner has started.
+ 	 */
+@@ -168,6 +218,15 @@ protected:
+ 	 */
+ 	virtual void on_button(const ipts::samples::Button & /* unused */) {};
+ 
++	/*!
++	 * For running application specific code after the click state of a frame was looked at.
++	 *
++	 * @param[in] click What the device said about its button.
++	 * @param[in] thresholds The thresholds that this frame makes necessary to send, if any.
++	 */
++	virtual void on_click(const ipts::samples::Click & /* unused */,
++			      const std::optional<ClickThresholds> & /* unused */) {};
++
+ 	/*!
+ 	 * For handling a standalone HID button report (e.g. Sensel haptic touchpad).
+ 	 *
+@@ -288,6 +347,60 @@ private:
+ 		this->on_button(data);
+ 	}
+ 
++	/*!
++	 * The click state of a haptic touchpad: the force on the pad and whether the firmware
++	 * holds the button down. With ClickForce set, the thresholds for the firmware follow from
++	 * it and from the contacts.
++	 *
++	 * @param[in] data The data to process.
++	 */
++	void process_click(const ipts::samples::Click &data)
++	{
++		if (!m_info.is_touchpad())
++			return;
++
++		m_click_state = data;
++
++		std::optional<ClickThresholds> thresholds = std::nullopt;
++
++		if (m_config.touchpad_click_force > 0) {
++			// The contacts are those of this frame: its heatmap comes before the click state.
++			usize palms = 0;
++			m_click_fingers.clear();
++
++			for (const contacts::Contact<f64> &contact : m_contacts) {
++				if (!contact.valid.value_or(true)) {
++					palms++;
++					continue;
++				}
++
++				if (!contact.index.has_value())
++					continue;
++
++				// centimeters to millimeters
++				m_click_fingers.push_back(ClickFinger {
++					contact.index.value(),
++					contact.mean.x() * m_config.width * 10,
++					contact.mean.y() * m_config.height * 10,
++				});
++			}
++
++			const f64 now = this->frame_time_ms();
++			f64 dt = 0.008;
++
++			if (m_click_last_ms > 0)
++				dt = std::clamp((now - m_click_last_ms) / 1000.0, 0.004, 0.05);
++
++			m_click_last_ms = now;
++
++			thresholds = m_click.update(m_click_fingers, palms, data.force, data.pressed, dt);
++			if (thresholds.has_value())
++				m_click_pending = thresholds;
++		}
++
++		this->on_click(data, thresholds);
++	}
++
+ 	/*!
+ 	 * Calculates the tilt-based offset of the stylus position.
+ 	 *
+diff --git a/src/core/generic/click-logic.hpp b/src/core/generic/click-logic.hpp
+new file mode 100644
+index 0000000..ffa4490
+--- /dev/null
++++ b/src/core/generic/click-logic.hpp
+@@ -0,0 +1,600 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef IPTSD_CORE_GENERIC_CLICK_LOGIC_HPP
++#define IPTSD_CORE_GENERIC_CLICK_LOGIC_HPP
++
++#include <common/types.hpp>
++
++#include <gsl/gsl>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++namespace iptsd::core {
++
++/*!
++ * The click thresholds of a haptic touchpad, as the host tells them to the firmware.
++ *
++ * The firmware of such a pad (Surface Laptop 7) measures the force on it, decides when a press is a
++ * click and plays the haptic tick. The two forces it compares with, in grams, come from the host:
++ * the button goes down above `press` and comes up again below `release`.
++ */
++struct ClickThresholds {
++	u16 press = 0;
++	u16 release = 0;
++
++	//! Whether a two finger scroll is being recognised (never set here, see ClickLogic).
++	u8 gesture = 0;
++
++	//! What the host knows about palms: 0 none, 1 only a palm, 3 and 4 palm and fingers.
++	u8 palm = 0;
++
++	bool operator==(const ClickThresholds &other) const
++	{
++		return press == other.press && release == other.release &&
++		       gesture == other.gesture && palm == other.palm;
++	}
++
++	bool operator!=(const ClickThresholds &other) const
++	{
++		return !(*this == other);
++	}
++};
++
++//! A finger on the touchpad, in millimeters.
++struct ClickFinger {
++	usize id = 0;
++	f64 x = 0;
++	f64 y = 0;
++};
++
++/*!
++ * Chooses the click thresholds for the situation on the pad, the way the touch processor that
++ * Microsoft ships for the pad on Windows does (TouchPenProcessor0C9F.dll, read from its code):
++ *
++ *  - the press gets heavier with every additional finger;
++ *  - while several fingers move without a click (scrolling), or one finger moves fast, a press does
++ *    not click at all, and what force was on the pad then must be let go before it does again;
++ *  - while the button is held and the finger moves (a drag), the button is only released when the
++ *    finger has almost left the pad;
++ *  - a palm alone cannot click.
++ *
++ * The numbers are those of the processor: its table of thresholds for the three levels of the
++ * Windows setting (one finger: 110/55, 150/95, 190/135 g), 5 mm of travel to recognise a gesture,
++ * 5, 8 and 20 mm/s to tell slow from fast. Levels in between blend the neighbouring columns.
++ *
++ * Differences from the original: lift prediction is not ported (it only delays a change of the drag
++ * type by a frame), its accessibility mode and its detector for parallel two finger motion (off by
++ * default there) are left out, and fingers and palms are what iptsd's contact finder says they are.
++ */
++class ClickLogic {
++public:
++	static constexpr int BLOCKED = 0x7FFF;
++
++private:
++	struct Row {
++		u8 key;
++		std::array<std::pair<int, int>, 3> levels;
++	};
++
++	// clang-format off
++	static constexpr std::array<Row, 12> TABLE {{
++		{0x00, {{{110, 55}, {150, 95}, {190, 135}}}},       // one finger, or none
++		{0x01, {{{160, 87}, {200, 127}, {240, 167}}}},      // two fingers
++		{0x02, {{{310, 201}, {350, 227}, {390, 253}}}},     // three fingers
++		{0x03, {{{310, 201}, {350, 227}, {390, 253}}}},     // four or more
++		{0x04, {{{32766, 200}, {32766, 200}, {32766, 200}}}}, // only a palm
++		{0x06, {{{110, 20}, {150, 20}, {190, 20}}}},        // drag, finger slow
++		{0x08, {{{32767, 200}, {32767, 200}, {32767, 200}}}}, // several fingers moving, no click
++		{0x0A, {{{32767, 32767}, {32767, 32767}, {32767, 32767}}}}, // one finger moving fast, no click
++		{0x11, {{{160, 55}, {200, 95}, {240, 135}}}},       // drag with two fingers
++		{0x12, {{{110, 0}, {150, 0}, {190, 0}}}},           // drag, finger fast
++		{0x13, {{{32766, 0}, {32766, 0}, {32766, 0}}}},     // a palm arrived after the fingers
++		{0xFF, {{{110, 55}, {150, 95}, {190, 135}}}},
++	}};
++	// clang-format on
++
++	static constexpr f64 TRAVEL = 5.0 * 5.0;   // (5 mm)^2: makes an armed detector active
++	static constexpr f64 SLOW = 5.0 * 5.0;     // (5 mm/s)^2: below it a drag is static
++	static constexpr f64 MOVING = 8.0 * 8.0;   // (8 mm/s)^2: above it a drag is dynamic
++	static constexpr f64 FAST = 20.0 * 20.0;   // (20 mm/s)^2: one finger moving fast
++
++	//! A value divided by the mean of the 15 values before it; 1 until 15 have been seen.
++	class Ratio {
++	private:
++		std::array<f64, 15> m_values {};
++		f64 m_total = 0;
++		usize m_count = 0;
++		usize m_pos = 0;
++
++	public:
++		void reset()
++		{
++			m_values.fill(0);
++			m_total = 0;
++			m_count = 0;
++			m_pos = 0;
++		}
++
++		f64 push(const f64 value)
++		{
++			f64 mean = 0;
++
++			if (m_count >= m_values.size())
++				mean = m_total / 15.0;
++			else
++				m_count++;
++
++			m_values[m_pos] = value;
++			m_pos = (m_pos + 1) % m_values.size();
++
++			m_total = 0;
++			for (usize i = 0; i < m_count; i++)
++				m_total += m_values[i];
++
++			return mean == 0 ? 1.0 : value / mean;
++		}
++	};
++
++	//! A gesture detector: idle (0), armed with the fingers' positions remembered (1), active (2).
++	struct Detector {
++		int state = 0;
++		std::vector<ClickFinger> remembered {};
++
++		void remember(const std::vector<ClickFinger> &fingers)
++		{
++			remembered = fingers;
++		}
++
++		/*!
++		 * How many fingers have travelled further than the threshold since they were remembered.
++		 * Null if they are not the same fingers any more (they are then remembered anew).
++		 */
++		std::optional<usize> travelled(const std::vector<ClickFinger> &fingers)
++		{
++			usize found = 0;
++			usize far = 0;
++
++			if (fingers.size() == remembered.size()) {
++				for (const ClickFinger &then : remembered) {
++					for (const ClickFinger &now : fingers) {
++						if (now.id != then.id)
++							continue;
++
++						const f64 dx = now.x - then.x;
++						const f64 dy = now.y - then.y;
++
++						found++;
++						if (dx * dx + dy * dy > TRAVEL)
++							far++;
++
++						break;
++					}
++				}
++			}
++
++			if (fingers.size() != remembered.size() || found != remembered.size()) {
++				this->remember(fingers);
++				return std::nullopt;
++			}
++
++			return far;
++		}
++
++		template <class Start, class Stop, class Moved>
++		bool step(const Start &start, const Stop &stop, const Moved &moved)
++		{
++			if (state == 0) {
++				if (start())
++					state = 1;
++			} else if (state == 1) {
++				if (stop())
++					state = 0;
++				else
++					state = moved() ? 2 : 1;
++			} else if (stop()) {
++				state = 0;
++			}
++
++			return state == 2;
++		}
++	};
++
++private:
++	f64 m_level = 1;
++	bool m_adaptive = true;
++	bool m_resend = true;
++
++	// the speed of a single finger
++	std::optional<ClickFinger> m_prev = std::nullopt;
++	f64 m_prev_speed = 0;
++	Ratio m_ratio {};
++	bool m_ratio_reset = false;
++
++	Detector m_drag {};      // the button is down and a finger moves
++	Detector m_several {};   // several fingers move, the button is up
++	Detector m_fast {};      // one finger moves fast, the button is up
++	int m_fast_slowing = 0;
++	int m_drag_type = 3;     // 0 static, 1 dynamic, 2 two fingers, 3 none
++
++	bool m_palm_first = false;
++	u8 m_palm_prev = 0;
++	int m_palm_frames = 0;
++
++	bool m_first_static = true;
++	std::pair<int, int> m_static {0, 0};
++	usize m_last_count = 0;
++	bool m_added = false;
++	u8 m_added_key = 0;
++	f64 m_added_level = 0;
++	std::pair<int, int> m_added_thresholds {0, 0};
++	std::pair<int, int> m_sent {0, 0};
++
++	// the offset that follows the force after a spell without clicks
++	bool m_held_back = false;
++	int m_peak = 0;
++	int m_offset = 0;
++	bool m_fresh = true;
++
++	u8 m_key = 0;
++
++public:
++	//! 80 g and 210 g for one finger: a bit lighter and firmer than Windows offers.
++	static constexpr f64 MIN_LEVEL = -0.75;
++	static constexpr f64 MAX_LEVEL = 2.5;
++
++	/*!
++	 * @param[in] level The level of the Windows setting: 0 light, 1 medium, 2 firm, or in between.
++	 *                  A little outside of that range the table is continued in a straight line.
++	 * @param[in] adaptive Whether the thresholds follow the situation, or stay at those for one finger.
++	 */
++	void configure(const f64 level, const bool adaptive)
++	{
++		m_level = std::clamp(level, MIN_LEVEL, MAX_LEVEL);
++		m_adaptive = adaptive;
++		m_resend = true;
++	}
++
++	//! The row of the table that the last update chose.
++	[[nodiscard]] u8 key() const
++	{
++		return m_key;
++	}
++
++	//! Makes the next update return the thresholds even if they did not change.
++	void resend()
++	{
++		m_resend = true;
++	}
++
++	/*!
++	 * Looks at one frame.
++	 *
++	 * @param[in] fingers The fingers on the pad.
++	 * @param[in] palms How many palms are on the pad.
++	 * @param[in] force The force on the pad in grams, as the firmware measured it.
++	 * @param[in] clicked Whether the firmware has the button down.
++	 * @param[in] dt The time since the last frame in seconds.
++	 * @return The thresholds to send to the firmware, if they have to be sent.
++	 */
++	std::optional<ClickThresholds> update(const std::vector<ClickFinger> &fingers,
++					      const usize palms,
++					      const int force,
++					      const bool clicked,
++					      const f64 dt)
++	{
++		const usize n = fingers.size();
++
++		if (!m_adaptive) {
++			const std::pair<int, int> fixed = this->lookup(0x00);
++			const bool send = m_resend || fixed != m_sent;
++
++			m_key = 0;
++			m_sent = fixed;
++			m_resend = false;
++
++			if (!send)
++				return std::nullopt;
++
++			return ClickThresholds {casts_u16(fixed.first), casts_u16(fixed.second), 0, 0};
++		}
++
++		// The speed of a single finger, and how it compares with the last 15 frames.
++		f64 speed = 0;
++		f64 ratio = 0;
++
++		if (n == 1) {
++			speed = this->speed(fingers.front(), dt);
++			ratio = m_ratio.push(speed);
++			m_ratio_reset = false;
++		} else if (!m_ratio_reset) {
++			m_ratio.reset();
++			m_ratio_reset = true;
++		}
++
++		// The button is down with one or two fingers, and one of them travels: a drag.
++		const bool drag = m_drag.step(
++			[&] {
++				const bool ok = clicked && (n == 1 || n == 2);
++				if (ok)
++					m_drag.remember(fingers);
++				return ok;
++			},
++			[&] { return !clicked || n < 1 || (m_drag_type == 2 && n < 2); },
++			[&] { return m_drag.travelled(fingers).value_or(0) > 0; });
++
++		// Several fingers, the button up, and all of them travel: scrolling, pinching, swiping.
++		const bool several = m_several.step(
++			[&] {
++				const bool ok = !clicked && n > 1;
++				if (ok)
++					m_several.remember(fingers);
++				return ok;
++			},
++			[&] { return clicked || n < 2; },
++			[&] { return m_several.travelled(fingers) == std::optional<usize> {n}; });
++
++		if (!drag) {
++			m_drag_type = 3;
++		} else if (n > 1) {
++			m_drag_type = 2;
++		} else if (SLOW > speed) {
++			m_drag_type = 0;
++		} else if (speed > MOVING) {
++			m_drag_type = 1;
++		}
++
++		// One finger, the button up, moving fast: pointing.
++		const bool fast = m_fast.step(
++			[&] {
++				const bool ok = !clicked && n == 1;
++				if (ok)
++					m_fast.remember(fingers);
++				return ok;
++			},
++			[&] {
++				if (n != 1 || clicked)
++					return true;
++
++				if (m_fast.state == 1)
++					return false;
++
++				m_fast_slowing = 0.6 > ratio ? m_fast_slowing + 1 : 0;
++
++				if (MOVING > speed || (0.6 > ratio && m_fast_slowing >= 3)) {
++					m_fast_slowing = 0;
++					return true;
++				}
++
++				return false;
++			},
++			[&] {
++				if (!(speed > FAST))
++					return false;
++
++				return m_fast.travelled(fingers) == std::optional<usize> {n};
++			});
++
++		// Palms.
++		u8 palm = 0;
++
++		if (palms > 0) {
++			if (n > 0) {
++				palm = m_palm_first ? 3 : 4;
++			} else {
++				m_palm_first = true;
++				palm = 1;
++			}
++		} else {
++			m_palm_first = false;
++		}
++
++		const bool palm_changed = palm != m_palm_prev;
++		m_palm_prev = palm;
++
++		// The row of the table.
++		u8 key = 0;
++
++		if (palm == 1) {
++			key = 0x04;
++		} else if (palm == 4 && m_palm_frames < 0x28) {
++			m_palm_frames++;
++			key = 0x13;
++		} else if (fast) {
++			key = 0x0A;
++		} else if (several) {
++			key = 0x08;
++		} else if (m_drag_type == 2) {
++			key = 0x11;
++		} else if (m_drag_type == 0) {
++			key = 0x06;
++		} else if (m_drag_type == 1) {
++			key = 0x12;
++		} else if (n == 0) {
++			key = 0x00;
++		} else {
++			key = gsl::narrow_cast<u8>(std::min<usize>(n, 4) - 1);
++		}
++
++		m_key = key;
++
++		int press = 0;
++		int release = 0;
++		std::tie(press, release) = this->lookup(key);
++
++		// A slow drag: do not let go only because the finger relaxed a little.
++		if (key != 0x06) {
++			m_first_static = true;
++		} else if (m_first_static) {
++			if (release >= std::max(force - 5, 5))
++				release = force > 10 ? force - 5 : 5;
++
++			m_static = {press, release};
++			m_first_static = false;
++		} else {
++			std::tie(press, release) = m_static;
++		}
++
++		// A finger was added while the button is down: keep the click.
++		const int cap = std::max(5, force - std::min(40, static_cast<int>(0.3 * force)));
++
++		if (clicked && n > 1 && n > m_last_count) {
++			m_added_level = m_level;
++
++			if (release >= cap)
++				release = cap;
++
++			m_added_key = key;
++			m_added_thresholds = {press, release};
++			m_added = true;
++		} else if (m_added) {
++			if (m_added_key == key && m_added_level == m_level)
++				std::tie(press, release) = m_added_thresholds;
++			else
++				m_added = false;
++		}
++
++		// After a spell in which a press could not click, a press that is still on the pad must
++		// not click at once: both thresholds are raised by what force there was, until it is let go.
++		const bool in_drag = m_drag_type != 3;
++		bool held_back = m_held_back;
++
++		if (held_back && press == BLOCKED) {
++			m_offset = 0;
++			m_peak = 0;
++			m_held_back = held_back = false;
++			m_fresh = true;
++		}
++
++		const bool fresh = m_fresh;
++		int offset = m_offset;
++		int peak = m_peak;
++
++		const bool leaving = m_sent.first == BLOCKED && press < BLOCKED;
++		const int most = std::max(force, peak);
++		const bool now = (leaving && (press - most) < static_cast<int>(press * (1.0 / 3.0))) ||
++				 held_back;
++
++		m_held_back = now;
++
++		if (press == BLOCKED) {
++			peak = peak == 0 ? force : static_cast<int>(force * 0.05 + peak * 0.95);
++			m_peak = peak;
++		}
++
++		if (now) {
++			if (peak != 0) {
++				offset = peak;
++				m_offset = offset;
++				m_peak = 0;
++			}
++
++			if (force <= offset - 30)
++				offset = force;
++
++			m_offset = offset;
++
++			if (n != 0 && force >= 50 && !in_drag) {
++				m_held_back = true;
++
++				if (fresh) {
++					if (!(offset > force - press + 50)) {
++						offset = force - press + 50;
++						m_offset = offset;
++					}
++
++					m_fresh = false;
++				}
++			} else {
++				offset = 0;
++				m_peak = 0;
++				m_held_back = false;
++				m_offset = 0;
++				m_fresh = true;
++			}
++		}
++
++		press = press + offset < BLOCKED ? press + offset : BLOCKED;
++
++		if (release + offset < BLOCKED)
++			release = release + offset;
++
++		const std::pair<int, int> thresholds {press, release};
++		const bool send = m_resend || thresholds != m_sent || palm_changed;
++
++		m_sent = thresholds;
++		m_resend = false;
++
++		if (palm != 4)
++			m_palm_frames = 0;
++
++		m_last_count = n;
++
++		if (!send)
++			return std::nullopt;
++
++		return ClickThresholds {casts_u16(press), casts_u16(release), 0, palm};
++	}
++
++private:
++	static u16 casts_u16(const int value)
++	{
++		return gsl::narrow_cast<u16>(std::clamp(value, 0, 0xFFFF));
++	}
++
++	[[nodiscard]] std::pair<int, int> lookup(const u8 key) const
++	{
++		const Row *row = &TABLE.back();
++
++		for (const Row &r : TABLE) {
++			if (r.key == key) {
++				row = &r;
++				break;
++			}
++		}
++
++		// Below the first and above the last level the neighbouring pair is continued.
++		const usize lo = (m_level >= 1) ? 1 : 0;
++		const f64 f = m_level - static_cast<f64>(lo);
++
++		const std::pair<int, int> a = row->levels[lo];
++		const std::pair<int, int> b = row->levels[lo + 1];
++
++		return {
++			static_cast<int>(std::lround(a.first + f * (b.first - a.first))),
++			static_cast<int>(std::lround(a.second + f * (b.second - a.second))),
++		};
++	}
++
++	//! The squared speed of the single finger in (mm/s)^2. The first sample after a rest is dropped.
++	f64 speed(const ClickFinger &finger, const f64 dt)
++	{
++		if (!m_prev.has_value()) {
++			m_prev = finger;
++			return 0;
++		}
++
++		const f64 dx = m_prev->x - finger.x;
++		const f64 dy = m_prev->y - finger.y;
++		const f64 v2 = (dx * dx + dy * dy) / (dt * dt);
++
++		m_prev = finger;
++
++		if (m_prev_speed == 0 && v2 != 0) {
++			m_prev_speed = v2;
++			return 0;
++		}
++
++		m_prev_speed = v2;
++		return v2;
++	}
++};
++
++} // namespace iptsd::core
++
++#endif // IPTSD_CORE_GENERIC_CLICK_LOGIC_HPP
+diff --git a/src/core/generic/config.hpp b/src/core/generic/config.hpp
+index d919a90..c24038b 100644
+--- a/src/core/generic/config.hpp
++++ b/src/core/generic/config.hpp
+@@ -49,6 +49,9 @@ public:
+ 	f64 touchpad_break_drop = 0;		/* fraction of the signal */
+ 	f64 touchpad_break_speed = 0;		/* mm/s */
+ 	f64 touchpad_coast_min_speed = 0;	/* mm/s */
++	f64 touchpad_haptic_intensity = -1;	/* < 0: the firmware's own */
++	f64 touchpad_click_force = 0;		/* grams for one finger; <= 0: the firmware's own */
++	bool touchpad_click_adaptive = true;	/* follow the situation on the pad, as Windows does */
+ 
+ 	// [Contacts]
+ 	std::string contacts_neutral = "mode";
+diff --git a/src/core/linux/config-loader.hpp b/src/core/linux/config-loader.hpp
+index 3f4004d..2b8b8c0 100644
+--- a/src/core/linux/config-loader.hpp
++++ b/src/core/linux/config-loader.hpp
+@@ -17,6 +17,7 @@
+ #include <spdlog/spdlog.h>
+ 
+ #include <filesystem>
++#include <limits>
+ #include <optional>
+ #include <set>
+ #include <string>
+@@ -72,6 +73,39 @@ public:
+ 		return m_config;
+ 	}
+ 
++	/*!
++	 * When the configuration files were last changed, as a number that only grows.
++	 * Used to pick up settings that can be changed while the daemon runs.
++	 */
++	[[nodiscard]] static i64 last_change()
++	{
++		namespace fs = std::filesystem;
++
++		// The clock of the file system may count from a date in the future: start below everything.
++		i64 newest = std::numeric_limits<i64>::min();
++		std::error_code ec;
++
++		const auto look = [&](const fs::path &path) {
++			const fs::file_time_type time = fs::last_write_time(path, ec);
++			if (!ec)
++				newest = std::max<i64>(newest, time.time_since_epoch().count());
++		};
++
++		if (const char *config_file_path = std::getenv("IPTSD_CONFIG_FILE")) {
++			look(config_file_path);
++			return newest;
++		}
++
++		look(common::buildopts::ConfigFile);
++		look(common::buildopts::ConfigDir);
++
++		for (fs::directory_iterator it {common::buildopts::ConfigDir, ec}, end; !ec && it != end;
++		     it.increment(ec))
++			look(it->path());
++
++		return newest;
++	}
++
+ private:
+ 	/*!
+ 	 * Load all configuration files from a directory.
+@@ -174,6 +208,9 @@ private:
+ 		this->get(ini, "Touchpad", "BreakDrop", m_config.touchpad_break_drop);
+ 		this->get(ini, "Touchpad", "BreakSpeed", m_config.touchpad_break_speed);
+ 		this->get(ini, "Touchpad", "CoastMinSpeed", m_config.touchpad_coast_min_speed);
++		this->get(ini, "Touchpad", "HapticIntensity", m_config.touchpad_haptic_intensity);
++		this->get(ini, "Touchpad", "ClickForce", m_config.touchpad_click_force);
++		this->get(ini, "Touchpad", "ClickAdaptive", m_config.touchpad_click_adaptive);
+ 
+ 		this->get(ini, "Contacts", "Neutral", m_config.contacts_neutral);
+ 		this->get(ini, "Contacts", "NeutralValue", m_config.contacts_neutral_value);
+diff --git a/src/core/linux/runner.hpp b/src/core/linux/runner.hpp
+index f90a911..f66a4af 100644
+--- a/src/core/linux/runner.hpp
++++ b/src/core/linux/runner.hpp
+@@ -15,10 +15,16 @@
+ 
+ #include <spdlog/spdlog.h>
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cmath>
++#include <condition_variable>
+ #include <filesystem>
+ #include <memory>
++#include <mutex>
++#include <optional>
+ #include <thread>
++#include <utility>
+ #include <type_traits>
+ #include <vector>
+ 
+@@ -57,6 +63,26 @@ private:
+ 	// The application that is being executed.
+ 	std::optional<App> m_application = std::nullopt;
+ 
++	// The configuration of the device, for the settings that are sent to it.
++	Config m_config {};
++
++	// What the configuration was loaded for, to load it again when its files change.
++	DeviceInfo m_info {};
++	i64 m_config_stamp = 0;
++	usize m_frames = 0;
++	bool m_echo_logged = false;
++	std::chrono::steady_clock::time_point m_last_frame {};
++
++	// Feature reports are a round trip to the device. The click thresholds change while the
++	// fingers move, so a thread of its own sends them: the frames do not have to wait.
++	std::mutex m_device_mutex {};
++	std::mutex m_sender_mutex {};
++	std::condition_variable m_sender_cv {};
++	std::optional<ClickThresholds> m_sender_pending = std::nullopt;
++	bool m_sender_stop = false;
++	bool m_sender_warned = false;
++	std::thread m_sender {};
++
+ public:
+ 	template <class... Args>
+ 	Runner(const std::filesystem::path &path, Args... args)
+@@ -70,7 +96,9 @@ public:
+ 		info.meta = m_ipts.metadata();
+ 
+ 		const ConfigLoader loader {info};
+-		m_application.emplace(loader.config(), info, std::move(args)...);
++		m_config = loader.config();
++		m_info = info;
++		m_application.emplace(m_config, info, std::move(args)...);
+ 
+ 		m_buffer.resize(m_ipts.buffer_size());
+ 
+@@ -104,6 +132,213 @@ public:
+ 		return m_application.value();
+ 	}
+ 
++	/*!
++	 * Tells the firmware of a haptic touchpad how hard a click with one finger has to be
++	 * pressed, as configured by ClickForce: 110, 150 and 190 g with releases of 55, 95 and
++	 * 135 g are the levels of the Windows setting. This is what holds while nothing touches
++	 * the pad; with ClickAdaptive the application follows the situation from the first frame
++	 * on. Never fatal.
++	 *
++	 * @param[in] force The press threshold in grams. Zero or less: nothing is sent.
++	 * @param[in] restore Whether this puts back plain thresholds instead of applying the setting.
++	 */
++	void apply_click_force(const f64 force, const bool restore = false)
++	{
++		if (force <= 0)
++			return;
++
++		try {
++			const std::lock_guard device {m_device_mutex};
++
++			const f64 lo = 110 + 40 * ClickLogic::MIN_LEVEL;
++			const f64 hi = 110 + 40 * ClickLogic::MAX_LEVEL;
++
++			const f64 press = std::clamp(std::round(force), lo, hi);
++			const f64 release = press - 55;
++
++			const bool sent =
++				m_ipts.set_click_thresholds(casts::to<u16>(press), casts::to<u16>(release));
++
++			if (restore)
++				spdlog::debug("Click thresholds put back to {} g and {} g", press, release);
++			else if (sent)
++				spdlog::info("ClickForce: {} g{}", press,
++					     m_config.touchpad_click_adaptive ? ", adaptive" : ", fixed");
++			else
++				spdlog::warn("ClickForce is set, but the device has no feedback report");
++		} catch (const std::exception &e) {
++			spdlog::warn("ClickForce: {}", e.what());
++		}
++	}
++
++	void apply_click_force()
++	{
++		this->apply_click_force(m_config.touchpad_click_force);
++	}
++
++	void start_sender()
++	{
++		m_sender_stop = false;
++		m_sender_pending.reset();
++
++		m_sender = std::thread {[this] {
++			std::unique_lock lock {m_sender_mutex};
++
++			while (true) {
++				m_sender_cv.wait(lock, [this] {
++					return m_sender_stop || m_sender_pending.has_value();
++				});
++
++				if (m_sender_stop)
++					break;
++
++				// Only the newest thresholds matter.
++				const ClickThresholds t = m_sender_pending.value();
++				m_sender_pending.reset();
++
++				lock.unlock();
++
++				try {
++					const std::lock_guard device {m_device_mutex};
++					m_ipts.set_click_thresholds(t.press, t.release, t.gesture, t.palm);
++				} catch (const std::exception &e) {
++					if (!std::exchange(m_sender_warned, true))
++						spdlog::warn("Click thresholds: {}", e.what());
++				}
++
++				lock.lock();
++			}
++		}};
++	}
++
++	void stop_sender()
++	{
++		if (!m_sender.joinable())
++			return;
++
++		{
++			const std::lock_guard lock {m_sender_mutex};
++			m_sender_stop = true;
++		}
++
++		m_sender_cv.notify_one();
++		m_sender.join();
++	}
++
++	/*!
++	 * After every frame: hand new click thresholds to the sender, and about once a second
++	 * look whether the configuration files have changed.
++	 */
++	void after_frame()
++	{
++		const std::optional<ClickThresholds> thresholds = m_application->take_click_thresholds();
++
++		if (thresholds.has_value()) {
++			{
++				const std::lock_guard lock {m_sender_mutex};
++				m_sender_pending = thresholds;
++			}
++
++			m_sender_cv.notify_one();
++		}
++
++		m_frames++;
++
++		// A moment in: what the firmware itself says it is using.
++		if (!m_echo_logged && m_frames >= 32 && m_config.touchpad_click_force > 0) {
++			const std::optional<ipts::samples::Click> &click = m_application->click_state();
++
++			if (click.has_value() && click->press_threshold < 32766) {
++				spdlog::info("The firmware reports click thresholds of {} g (press) and {} g (release)",
++					     click->press_threshold, click->release_threshold);
++				m_echo_logged = true;
++			}
++		}
++
++		// About once a second while frames come in, and at once after a pause: a setting that
++		// was changed while nothing touched the pad holds from the first touch on.
++		const auto now = std::chrono::steady_clock::now();
++		const bool paused = now - std::exchange(m_last_frame, now) > 250ms;
++
++		if (!paused && m_frames % 128 != 0)
++			return;
++
++		const i64 stamp = ConfigLoader::last_change();
++		if (stamp == m_config_stamp)
++			return;
++
++		m_config_stamp = stamp;
++		this->reload_settings();
++	}
++
++	/*!
++	 * The settings that can change while the daemon runs: ClickForce, ClickAdaptive and
++	 * HapticIntensity. Everything else in the configuration needs a restart.
++	 */
++	void reload_settings()
++	{
++		try {
++			const ConfigLoader loader {m_info};
++			const Config fresh = loader.config();
++
++			const bool was_set = m_config.touchpad_click_force > 0;
++			const bool had_intensity = m_config.touchpad_haptic_intensity >= 0;
++
++			m_config.touchpad_click_force = fresh.touchpad_click_force;
++			m_config.touchpad_click_adaptive = fresh.touchpad_click_adaptive;
++			m_config.touchpad_haptic_intensity = fresh.touchpad_haptic_intensity;
++
++			m_application->configure_click(m_config);
++
++			// Switched off: back to what the firmware uses when it is left alone.
++			if (was_set && m_config.touchpad_click_force <= 0) {
++				this->apply_click_force(150, true);
++				spdlog::info("ClickForce is not set anymore: 150 g, the default of the firmware");
++			} else {
++				this->apply_click_force();
++			}
++
++			if (had_intensity && m_config.touchpad_haptic_intensity < 0) {
++				m_config.touchpad_haptic_intensity = 50;
++				this->apply_haptic_intensity();
++				m_config.touchpad_haptic_intensity = -1;
++			} else {
++				this->apply_haptic_intensity();
++			}
++
++			m_echo_logged = false;
++			m_frames = 0;
++		} catch (const std::exception &e) {
++			spdlog::warn("The changed configuration was not applied: {}", e.what());
++		}
++	}
++
++	/*!
++	 * Tells the firmware of a haptic touchpad how strong its click feedback should be, as
++	 * configured by HapticIntensity. The firmware forgets it when it resets, so this runs
++	 * every time the data flow is started. Never fatal: a touchpad with the firmware's own
++	 * feedback is better than none.
++	 */
++	void apply_haptic_intensity()
++	{
++		if (m_config.touchpad_haptic_intensity < 0)
++			return;
++
++		try {
++			const std::lock_guard device {m_device_mutex};
++
++			const u32 wanted = casts::to<u32>(std::round(m_config.touchpad_haptic_intensity));
++			const std::optional<u32> sent = m_ipts.set_haptic_intensity(wanted);
++
++			if (sent.has_value())
++				spdlog::info("HapticIntensity: {}", sent.value());
++			else
++				spdlog::warn("HapticIntensity is set, but the device has no such setting");
++		} catch (const std::exception &e) {
++			spdlog::warn("HapticIntensity: {}", e.what());
++		}
++	}
++
+ 	/*!
+ 	 * Stops the loop that reads from the device.
+ 	 *
+@@ -128,6 +363,12 @@ public:
+ 		// Enable multitouch mode
+ 		m_ipts.set_mode(ipts::Device::Mode::Multitouch);
+ 
++		// Haptic touchpads: click force and feedback strength from the configuration
++		m_config_stamp = ConfigLoader::last_change();
++		this->apply_click_force();
++		this->apply_haptic_intensity();
++		this->start_sender();
++
+ 		// Signal the application that the data flow has started.
+ 		m_application->on_start();
+ 
+@@ -145,6 +386,7 @@ public:
+ 
+ 				if (m_ipts.is_touch_data(m_buffer)) {
+ 					m_application->process(data);
++					this->after_frame();
+ 				} else if (m_ipts.is_button_data(m_buffer)) {
+ 					m_application->process_button_report(data);
+ 				} else {
+@@ -168,6 +410,11 @@ public:
+ 			errors = 0;
+ 		}
+ 
++		this->stop_sender();
++
++		// The last thresholds may have been those of a moving finger, which block clicks.
++		this->apply_click_force(m_config.touchpad_click_force, true);
++
+ 		// Signal the application that the data flow has stopped.
+ 		m_application->on_stop();
+ 
+diff --git a/src/ipts/descriptor.hpp b/src/ipts/descriptor.hpp
+index 8cc13b9..efacaf6 100644
+--- a/src/ipts/descriptor.hpp
++++ b/src/ipts/descriptor.hpp
+@@ -74,6 +74,26 @@ public:
+ 	/*!
+ 	 * Whether the HID descriptor indicates that this device is a touchscreen.
+ 	 */
++	/*!
++	 * Tries to find the report that carries feedback from the host to the firmware.
++	 *
++	 * @return The HID report for host feedback, if the device has one.
++	 */
++	[[nodiscard]] std::optional<hid::Report> find_feedback_report() const
++	{
++		return m_hid_descriptor.find_report(protocol::descriptor::is_feedback);
++	}
++
++	/*!
++	 * Tries to find the report that sets the strength of a haptic touchpad's click feedback.
++	 *
++	 * @return The HID report containing the haptic intensity, if the device has one.
++	 */
++	[[nodiscard]] std::optional<hid::Report> find_haptic_intensity_report() const
++	{
++		return m_hid_descriptor.find_report(protocol::descriptor::is_haptic_intensity);
++	}
++
+ 	[[nodiscard]] bool is_touchscreen() const
+ 	{
+ 		return m_hid_descriptor.has_collection(protocol::descriptor::is_touchscreen);
+diff --git a/src/ipts/device.hpp b/src/ipts/device.hpp
+index 958b431..f947ed2 100644
+--- a/src/ipts/device.hpp
++++ b/src/ipts/device.hpp
+@@ -185,6 +185,85 @@ public:
+ 		m_hid->set_feature(buffer);
+ 	}
+ 
++	/*!
++	 * Tells the firmware of a haptic touchpad how hard a press must be to count as a click.
++	 *
++	 * The firmware compares the force on the pad with two thresholds: the button goes down
++	 * above the press threshold and up again below the release threshold. It takes them
++	 * from the host through the feedback report, as the message
++	 *
++	 *   8E A8  press (u16, grams)  release (u16, grams)  gesture flag  palm state
++	 *
++	 * which is what the touch processor on Windows sends whenever its thresholds change
++	 * (one finger: 110/55, 150/95 or 190/135 g for the three levels of the Windows setting).
++	 *
++	 * @param[in] press The force in grams above which the button is pressed.
++	 * @param[in] release The force in grams below which the button is released.
++	 * @param[in] gesture Whether a two finger scroll is in progress.
++	 * @param[in] palm What the host knows about palms (0: none).
++	 * @return Whether the message was sent (false: the device has no feedback report).
++	 */
++	bool set_click_thresholds(const u16 press,
++				  const u16 release,
++				  const u8 gesture = 0,
++				  const u8 palm = 0) const
++	{
++		const std::optional<hid::Report> report = m_descriptor.find_feedback_report();
++		if (!report.has_value() || !report->report_id.has_value() || report->bytes() < 8)
++			return false;
++
++		std::vector<u8> buffer(report->bytes() + 1);
++		buffer[0] = report->report_id.value();
++		buffer[1] = 0x8E;
++		buffer[2] = 0xA8;
++		buffer[3] = gsl::narrow_cast<u8>(press & 0xFF);
++		buffer[4] = gsl::narrow_cast<u8>(press >> 8);
++		buffer[5] = gsl::narrow_cast<u8>(release & 0xFF);
++		buffer[6] = gsl::narrow_cast<u8>(release >> 8);
++		buffer[7] = gesture;
++		buffer[8] = palm;
++
++		m_hid->set_feature(buffer);
++
++		return true;
++	}
++
++	/*!
++	 * Sets the strength of the feedback that a haptic touchpad plays for a click.
++	 *
++	 * The firmware plays the feedback by itself. The value is limited to the range of the
++	 * report (zero turns the feedback off). There is no getter: the Surface Laptop 7 pad
++	 * answers a read of this report with its default, whatever was set.
++	 *
++	 * @param[in] intensity The new strength.
++	 * @return The value that was sent, or null if the device has no such setting.
++	 */
++	std::optional<u32> set_haptic_intensity(const u32 intensity) const
++	{
++		namespace desc = protocol::descriptor;
++
++		const std::optional<hid::Report> report = m_descriptor.find_haptic_intensity_report();
++		if (!report.has_value() || !report->report_id.has_value() || report->fields.empty())
++			return std::nullopt;
++
++		// The value must be the first thing in the report and fit into one byte.
++		const hid::Field &field = report->fields.front();
++		if (!field.has_usage(desc::USAGE_PAGE_HAPTICS, desc::USAGE_HAPTIC_INTENSITY) ||
++		    field.count != 1 || field.size == 0 || field.size > 8 ||
++		    field.logical_max < field.logical_min)
++			return std::nullopt;
++
++		const u32 value = std::clamp(intensity, field.logical_min, field.logical_max);
++
++		std::vector<u8> buffer(report->bytes() + 1);
++		buffer[0] = report->report_id.value();
++		buffer[1] = gsl::narrow<u8>(value);
++
++		m_hid->set_feature(buffer);
++
++		return value;
++	}
++
+ 	/*!
+ 	 * Checks whether a buffer contains IPTS touch data.
+ 	 *
+diff --git a/src/ipts/parser.hpp b/src/ipts/parser.hpp
+index af39c41..42d198e 100644
+--- a/src/ipts/parser.hpp
++++ b/src/ipts/parser.hpp
+@@ -13,6 +13,7 @@
+ #include "protocol/report.hpp"
+ #include "protocol/stylus.hpp"
+ #include "samples/button.hpp"
++#include "samples/click.hpp"
+ #include "samples/dft.hpp"
+ #include "samples/stylus.hpp"
+ #include "samples/touch.hpp"
+@@ -43,6 +44,9 @@ public:
+ 	// The callback that is invoked when a button sample was parsed.
+ 	std::function<void(const samples::Button &)> on_button;
+ 
++	//! The callback that is invoked when the click state of a haptic touchpad was parsed.
++	std::function<void(const samples::Click &)> on_click;
++
+ 	// The callback that is invoked when a metadata report was parsed.
+ 	std::function<void(const Metadata &)> on_metadata;
+ 
+@@ -237,7 +241,23 @@ private:
+ 			break;
+ 		default: {
+ 			const auto type_byte = static_cast<u8>(frame.type);
+-			if (type_byte == 0x94) {
++			if (type_byte == 0x96) {
++				/*
++				 * Haptic touchpads (Surface Laptop 7): 48 bytes about the button in every
++				 * frame. The force on the pad in grams (i16 at 0), six floats for the force
++				 * sensors, the button (byte 0x1d), and the thresholds that the firmware
++				 * compares the force with (u16 at 0x20 and 0x22).
++				 */
++				const auto bytes = sub.subspan<u8>(sub.size());
++				if (bytes.size() >= 0x24 && this->on_click) {
++					samples::Click click {};
++					click.force = gsl::narrow_cast<i16>(bytes[0] | (bytes[1] << 8));
++					click.pressed = bytes[0x1d] != 0;
++					click.press_threshold = gsl::narrow_cast<u16>(bytes[0x20] | (bytes[0x21] << 8));
++					click.release_threshold = gsl::narrow_cast<u16>(bytes[0x22] | (bytes[0x23] << 8));
++					this->on_click(click);
++				}
++			} else if (type_byte == 0x94) {
+ 				const auto bytes = sub.subspan<u8>(sub.size());
+ 				if (bytes.size() >= 3 && this->on_button) {
+ 					samples::Button button {};
+diff --git a/src/ipts/protocol/descriptor.hpp b/src/ipts/protocol/descriptor.hpp
+index f8eb97f..3480191 100644
+--- a/src/ipts/protocol/descriptor.hpp
++++ b/src/ipts/protocol/descriptor.hpp
+@@ -14,6 +14,7 @@ namespace hid = iptsd::hid;
+ 
+ constexpr u16 USAGE_PAGE_BUTTON = 0x0009;
+ constexpr u16 USAGE_PAGE_DIGITIZER = 0x000D;
++constexpr u16 USAGE_PAGE_HAPTICS = 0x000E;
+ constexpr u16 USAGE_PAGE_VENDOR = 0xFF00;
+ 
+ constexpr u8 USAGE_TOUCHSCREEN = 0x04;
+@@ -22,7 +23,9 @@ constexpr u8 USAGE_TOUCHPAD = 0x05;
+ constexpr u8 USAGE_SCAN_TIME = 0x56;
+ constexpr u8 USAGE_GESTURE_DATA = 0x61;
+ constexpr u8 USAGE_SET_MODE = 0xC8;
++constexpr u8 USAGE_FEEDBACK = 0xC9;
+ constexpr u8 USAGE_METADATA = 0x63;
++constexpr u8 USAGE_HAPTIC_INTENSITY = 0x23;
+ 
+ constexpr u16 USAGE_BUTTON_1 = 0x0001;
+ 
+@@ -78,6 +81,34 @@ inline bool is_metadata(const hid::Report &report)
+ 	       report.has_usage(USAGE_PAGE_DIGITIZER, USAGE_METADATA);
+ }
+ 
++/*!
++ * Checks if a given report carries feedback from the host to the firmware.
++ *
++ * On Windows the touch processor that runs on the host uses this report to tell the firmware
++ * things that only the host knows. A message starts with 0x8E and a command byte.
++ *
++ * @param[in] report The report to check.
++ * @return Whether the report matches the properties for a feedback report.
++ */
++inline bool is_feedback(const hid::Report &report)
++{
++	return report.type == hid::Report::Type::Feature &&
++	       report.has_usage(USAGE_PAGE_VENDOR, USAGE_FEEDBACK);
++}
++
++/*!
++ * Checks if a given report sets the strength of the feedback that a haptic touchpad plays by
++ * itself when its button is pressed and released.
++ *
++ * @param[in] report The report to check.
++ * @return Whether the report matches the properties for a haptic intensity report.
++ */
++inline bool is_haptic_intensity(const hid::Report &report)
++{
++	return report.type == hid::Report::Type::Feature &&
++	       report.has_usage(USAGE_PAGE_HAPTICS, USAGE_HAPTIC_INTENSITY);
++}
++
+ /*!
+  * Checks if a given collection indicates that this device is a touchscreen.
+  *
+diff --git a/src/ipts/samples/click.hpp b/src/ipts/samples/click.hpp
+new file mode 100644
+index 0000000..7727a23
+--- /dev/null
++++ b/src/ipts/samples/click.hpp
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef IPTSD_IPTS_SAMPLES_CLICK_HPP
++#define IPTSD_IPTS_SAMPLES_CLICK_HPP
++
++#include <common/types.hpp>
++
++namespace iptsd::ipts::samples {
++
++/*!
++ * What the firmware of a haptic touchpad says about its button in every frame.
++ */
++struct Click {
++	//! The force on the pad in grams.
++	i16 force = 0;
++
++	//! Whether the firmware has the button down.
++	bool pressed = false;
++
++	//! The force in grams above which the firmware presses the button.
++	u16 press_threshold = 0;
++
++	//! The force in grams below which the firmware releases the button.
++	u16 release_threshold = 0;
++};
++
++} // namespace iptsd::ipts::samples
++
++#endif // IPTSD_IPTS_SAMPLES_CLICK_HPP
+-- 
+2.56.1
+

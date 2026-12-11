@@ -98,7 +98,7 @@ can also pull in the newest kernel's `kernel-core` without its `kernel-modules` 
 `kernel-devel-matched` dependency); `install.sh deps` completes such a kernel.
 
 **Touchpad.** `iptsd/build.sh` clones the alex-lentz fork of iptsd (it carries the Sensel haptic
-touchpad support this laptop needs), applies the twelve patches in `iptsd/patches/`, and builds it
+touchpad support this laptop needs), applies the thirteen patches in `iptsd/patches/`, and builds it
 with fmt, spdlog and inih from iptsd's own meson wraps, linked statically: the installed binaries
 depend only on the toolchain's runtime (glibc, libstdc++, libgcc_s). The distribution's sonames of
 two of them changed with this release (Fedora 44 to 45: fmt 11 to 12, spdlog 1.15 to 1.17; inih is
@@ -185,6 +185,21 @@ whose signal has dropped this far is leaving and does not move the pointer), `Co
 only a lift faster than this keeps its momentum; lower it if flicks stop dead, raise it if the
 pointer or a scroll drifts on after you stop). The file explains each with the measurement behind
 it. Restart with `sudo systemctl restart 'iptsd@*'`.
+The click: `sl7-touchpad` chooses how hard a press has to be and how strong the haptic tick is, without
+sudo and without restarting anything. Run it with no arguments and adjust both with single keys while
+pressing the pad, or give the setting: `sl7-touchpad click light` (110 g; `medium` is 150 g, what the
+pad does by itself; `firm` is 190 g; or any weight from 80 to 210), `sl7-touchpad haptic low` (`off`,
+`low`, `normal`, `high`, `max`, or 0 to 100), `sl7-touchpad adaptive off`, `sl7-touchpad reset`. The
+default here is 110 g, adaptive, with the pad's own tick strength.
+How it works: the pad's firmware decides when a press becomes a click and plays the tick, and takes the
+press and release force from the host. On Windows, Microsoft's touchpad processor sends them whenever
+what is on the pad changes; iptsd now does the same, with the same table (`ClickForce`, `ClickAdaptive`
+and `HapticIntensity` under `[Touchpad]`). Adaptive means: two fingers need about 50 g more than one and
+three about 200 g more, a held click lets go only at 20 g with the finger at rest and only when the
+finger lifts during a drag, and a finger that is moving fast, or several moving fingers, cannot click at
+all. `sl7-touchpad` writes `/etc/iptsd.d/99-zz-touchpad-settings.conf` (writable for the wheel group),
+and iptsd applies a change within a second during a touch, otherwise at the next touch. The standard
+HID setting for click force is in the pad's descriptor too; the firmware acknowledges it and ignores it.
 
 `~/.config/sl7-audio/speaker-graph.conf`, the `control` block of the speaker plugin: `Enable` (0 passes
 the sound through with only the volume applied, to compare), `Bass limit` and `Treble limit` (60 and 15:
@@ -290,7 +305,7 @@ rebuilt the modules and the version lock kept libcamera).
 
 ## Diagnostics
 
-`tools/`: `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; raw heatmap +
+`tools/`: `sl7-touchpad` (click weight and haptic strength; installed to `/usr/local/bin`), `haptic.py` (root; send click thresholds or tick strength straight to the pad, for experiments), `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; raw heatmap +
 evdev recording with prompted gestures), `capture-feel.py` (root; a listen-only recording of the
 raw reports with timestamps and of the touchpad's input nodes, prompted for landing, lifting, slow
 motion, clicks and flicks; iptsd keeps running and `iptsd-replay` reads the result), `metrics.py` and `hmstats.py` (analyse an

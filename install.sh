@@ -3,7 +3,7 @@
 #   sudo ./install.sh all        deps, kernel modules, configs, touchpad daemon, webcam stack
 #   sudo ./install.sh kernel     patched modules (DKMS when available, so kernel updates rebuild them; enrols the signing key when Secure Boot is on)
 #   sudo ./install.sh configs    udev/systemd/libinput/wireplumber/modprobe/dracut files, kernel command line, initramfs rebuild
-#   sudo ./install.sh iptsd      touchpad daemon fork with the fixes (builds first if needed)
+#   sudo ./install.sh iptsd      touchpad daemon fork with the fixes (builds first if needed), and sl7-touchpad
 #   sudo ./install.sh libcamera  patched libcamera 0.7.2 + OV02C10 tuning (Fedora RPM rebuild, or from source)
 #   sudo ./install.sh vte        optional, Fedora: VTE rebuilt so touchpad scrolling in Ptyxis/Console TUI programs is sane
 #   sudo ./install.sh deps       install build dependencies (Fedora; prints the list elsewhere)
@@ -245,6 +245,13 @@ cmd_iptsd() {
   meson install -C "$D/iptsd/src/build" --no-rebuild --skip-subprojects >/dev/null \
     || { echo "== meson install failed, rebuilding =="; as_user "$D/iptsd/build.sh"; meson install -C "$D/iptsd/src/build" --no-rebuild --skip-subprojects >/dev/null; }
   install -D -m 644 "$D/configs/etc/iptsd.d/99-surface-laptop-7-touchpad.conf" /etc/iptsd.d/99-surface-laptop-7-touchpad.conf
+  # sl7-touchpad chooses click weight and haptic strength without sudo: it writes this file, which iptsd
+  # reads after the one above and applies while running. Writable for administrators only; what it holds is
+  # kept across reinstalls.
+  install -m 755 "$D/tools/sl7-touchpad" /usr/local/bin/sl7-touchpad
+  local sf=/etc/iptsd.d/99-zz-touchpad-settings.conf
+  [ -e "$sf" ] || : > "$sf"
+  chown root:"$(getent group wheel >/dev/null && echo wheel || echo root)" "$sf"; chmod 664 "$sf"
   install -D -m 644 "$D/configs/etc/libinput/local-overrides.quirks" /etc/libinput/local-overrides.quirks
   install -D -m 644 "$D/configs/etc/systemd/system/iptsd-resume.service" /etc/systemd/system/iptsd-resume.service
   for b in iptsd iptsd-check-device; do
@@ -260,6 +267,9 @@ cmd_iptsd() {
   sleep 2
   units=$(systemctl list-units --plain --no-legend --state=running 'iptsd@*.service' | awk '{print $1}' | paste -sd' ')
   if [ -n "$units" ] && grep -q 'IPTSD Virtual Touchpad' /proc/bus/input/devices; then echo "iptsd running ($units), virtual touchpad present"
+    # the click weight and haptic strength the pad was told, when the configuration sets them
+    journalctl -b -u 'iptsd@*' --since "-20s" --no-pager -o cat 2>/dev/null | grep -E 'ClickForce|HapticIntensity' | sed 's/^.*\] //; s/^/  /' | tail -2 || true
+    echo "  to change the click: sl7-touchpad"
   elif [ -n "$units" ]; then echo "iptsd running ($units) but no IPTSD Virtual Touchpad device yet; check: journalctl -b -u 'iptsd@*'"
   else echo "WARNING: no iptsd@ unit is running, the touchpad stays in the firmware's mouse mode. Check the udev helper on the touchpad's node (exit 0 expected): /usr/local/bin/iptsd-check-device /dev/hidrawN; echo \$?  then  udevadm info /dev/hidrawN | grep -E 'TAGS|SYSTEMD_WANTS'  and  journalctl -b -u 'iptsd@*'  (udevadm test does not run PROGRAM= and cannot show this)"; fi
 }
@@ -370,6 +380,8 @@ cmd_status() {
   else
     iu=$(systemctl list-units --plain --no-legend 'iptsd@*.service' 2>/dev/null | awk '{print $1, $4}' | head -1)
     if [ -n "$iu" ]; then echo "  iptsd: $ib, $iu, virtual touchpad $(grep -q 'IPTSD Virtual Touchpad' /proc/bus/input/devices && echo present || echo MISSING)"
+      if ! grep -q ClickForce "$ib" 2>/dev/null; then echo "  touchpad click: this iptsd cannot set it (older build; run: sudo ./install.sh iptsd)"
+      elif command -v sl7-touchpad >/dev/null; then echo "  touchpad click: $(sl7-touchpad show --line 2>/dev/null) (change with: sl7-touchpad)"; fi
     else echo "  iptsd: $ib, NOT RUNNING (touchpad in firmware mouse mode; run: sudo ./install.sh iptsd, then: journalctl -b -u 'iptsd@*')"; fi
   fi
   local lc; lc=$(rpm -q libcamera 2>/dev/null) || lc=
