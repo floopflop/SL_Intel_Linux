@@ -30,6 +30,7 @@ static void make(inst_t *t, unsigned long rate)
 	t->ctl[P_VOL_L] = t->ctl[P_VOL_R] = 1; t->ctl[P_ENABLE] = 1; t->ctl[P_TRIM] = 0; t->ctl[P_DSP_HP] = 1;
 	t->ctl[P_BASS_LIMIT] = 60; t->ctl[P_TREBLE_LIMIT] = 60; t->ctl[P_STAGES] = 31;
 	t->ctl[P_OUT_GAIN] = getenv("SL7_OUT_GAIN") ? (float)atof(getenv("SL7_OUT_GAIN")) : 0;
+	t->ctl[P_TAPER] = getenv("SL7_TAPER") ? (float)atof(getenv("SL7_TAPER")) : 3;    /* 3: the volume as given */
 	t->d->activate(t->h);
 }
 

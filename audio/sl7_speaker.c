@@ -43,6 +43,7 @@ enum {
 	P_TREBLE_LIMIT,  /* same for the high shelf */
 	P_STAGES,        /* bit mask of the stages below, 31 = all */
 	P_OUT_GAIN,      /* dB added at the very end, undoing a fixed attenuation of the sink behind the plugin */
+	P_TAPER,         /* the volume slider's curve: gain = position ^ taper. 3 = PipeWire's own, 1.75 = Windows' */
 	P_LATENCY,       /* out: delay in samples */
 	P_COUNT
 };
@@ -295,6 +296,7 @@ static void run(LADSPA_Handle h, unsigned long count)
 	const LADSPA_Data *in[2] = { p->port[P_IN_L], p->port[P_IN_R] };
 	LADSPA_Data *out[2] = { p->port[P_OUT_L], p->port[P_OUT_R] };
 	double vol_t[2] = { ctl(p, P_VOL_L, 0, 1, 0), ctl(p, P_VOL_R, 0, 1, 0) };
+	double taper = ctl(p, P_TAPER, 1, 3, 3);
 	double en_t = ctl(p, P_ENABLE, 0, 1, 1) >= 0.5 ? 1.0 : 0.0;
 	int dsp_hp = ctl(p, P_DSP_HP, 0, 1, 1) >= 0.5;
 	int mask = (int)(ctl(p, P_STAGES, 0, 31, 31) + 0.5);
@@ -304,6 +306,16 @@ static void run(LADSPA_Handle h, unsigned long count)
 	int c, j;
 
 	if (!in[0] || !in[1] || !out[0] || !out[1]) return;
+
+	/* The sink's volume arrives as PipeWire means it: the cube of the slider's position, which is
+	 * -18 dB half way and -36 dB at a quarter. The tuning was made for the slider of Windows, whose
+	 * curve is close to position ^ 1.75 (-10.5 dB half way, -20 dB at a quarter, -35 dB at a tenth):
+	 * its volume-dependent stages only span the top 25 dB, which is most of that slider and a fifth
+	 * of PipeWire's. So the position is taken back out of the volume and raised to the taper. */
+	if (taper < 3.0) {
+		vol_t[0] = pow(vol_t[0], taper / 3.0);
+		vol_t[1] = pow(vol_t[1], taper / 3.0);
+	}
 	if (p->port[P_LATENCY]) *p->port[P_LATENCY] = (LADSPA_Data)p->D;
 	_mm_setcsr(csr | 0x8040);                 /* flush-to-zero, denormals-are-zero */
 	if (!p->ok) mask = 0;
@@ -506,11 +518,11 @@ static void cleanup(LADSPA_Handle h)
 
 static const LADSPA_PortDescriptor port_desc[P_COUNT] = {
 	AUDIO_IN, AUDIO_IN, AUDIO_OUT, AUDIO_OUT, CTL_IN, CTL_IN, CTL_IN, CTL_IN, CTL_IN, CTL_IN, CTL_IN, CTL_IN, CTL_IN,
-	CTL_OUT,
+	CTL_IN, CTL_OUT,
 };
 static const char *const port_names[P_COUNT] = {
 	"In L", "In R", "Out L", "Out R", "Volume L", "Volume R", "Enable", "Trim", "DSP highpass", "Bass limit", "Treble limit",
-	"Stages", "Output gain", "latency",
+	"Stages", "Output gain", "Taper", "latency",
 };
 static const LADSPA_PortRangeHint port_hints[P_COUNT] = {
 	{ 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 },
@@ -523,6 +535,7 @@ static const LADSPA_PortRangeHint port_hints[P_COUNT] = {
 	{ BOUNDED | LADSPA_HINT_DEFAULT_MAXIMUM, 0, 60 },                         /* Treble limit (dB) */
 	{ BOUNDED | LADSPA_HINT_INTEGER | LADSPA_HINT_DEFAULT_MAXIMUM, 0, 31 },   /* Stages */
 	{ BOUNDED | LADSPA_HINT_DEFAULT_MINIMUM, 0, 40 },                         /* Output gain (dB) */
+	{ BOUNDED | LADSPA_HINT_DEFAULT_MAXIMUM, 1, 3 },                          /* Taper: PipeWire's curve unless told */
 	{ 0, 0, 0 },
 };
 

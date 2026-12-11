@@ -20,6 +20,7 @@ import argparse
 import json
 import math
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -56,8 +57,18 @@ def sink_volume_set_raw(vals):
     sh("pactl", "set-sink-volume", SINK, *[str(v) for v in vals])
 
 
+def taper():
+    """The curve of the speaker sink's slider: gain = position ^ taper (the plugin's Taper control; 3 without one)."""
+    conf = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "sl7-audio", "speaker-graph.conf")
+    try:
+        m = re.search(r'^\s*"Taper"\s*=\s*([0-9.]+)', open(conf).read(), re.M)
+    except OSError:
+        m = None
+    return float(m.group(1)) if m else 3.0
+
+
 def sink_volume_set_db(db):
-    v = int(round(65536 * (10 ** (db / 20)) ** (1 / 3)))                # PulseAudio volumes are cubic
+    v = int(round(65536 * (10 ** (db / 20)) ** (1 / taper())))          # the slider position that gives this gain
     sink_volume_set_raw([v, v])
 
 

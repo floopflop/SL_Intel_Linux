@@ -11,6 +11,7 @@ tests/harness.c with sine waves and hostile signals. Covered:
   3. each narrow-band limiter holding its band at the limit
   4. the output limiter's ceiling, the ceiling under hostile input (stress), and the output gain
   5. the ceiling behind the DSP's high-pass, which comes after the plugin
+  6. the volume slider's curve
 """
 import cmath
 import importlib.util
@@ -104,11 +105,14 @@ def reference(ch, f, vol_db, trim, dsp_hp, bass_lim=60, treble_lim=60):
     return gt.db(h)
 
 
-def run(*args, out_gain=None):
+def run(*args, out_gain=None, taper=None):
     env = dict(os.environ)
     env.pop("SL7_OUT_GAIN", None)
+    env.pop("SL7_TAPER", None)
     if out_gain is not None:
         env["SL7_OUT_GAIN"] = str(out_gain)
+    if taper is not None:
+        env["SL7_TAPER"] = str(taper)
     r = subprocess.run([harness, *[str(a) for a in args]], capture_output=True, text=True, env=env)
     return r.returncode, r.stdout.strip()
 
@@ -210,6 +214,22 @@ for enable in (1, 0):
                     worst = (after, f"{name} {f} Hz at {in_db:+d} dBFS, {'processing on' if enable else 'bypass'}")
 verdict(worst[0] <= lim + TRIM + 0.01, f"peak behind the high-pass, 96 hostile signals: at most {worst[0]:+.2f} dBFS ({worst[1]}); "
         f"ceiling with the {TRIM} dB DSP trim: {lim + TRIM:+.1f}")
+
+# 6 ---------------------------------------------------------------------------------------------------
+print("6. the volume slider's curve (Taper): the gain at a slider position, against what Windows gives there")
+# Windows 10, software volume, range -96 dB: position in percent and dB as IAudioEndpointVolume reports them
+WINDOWS = {90: -1.60, 70: -5.41, 50: -10.51, 25: -20.40, 10: -34.75, 4: -48.28}
+TAPER = 1.75
+for pct, win in WINDOWS.items():
+    pos = pct / 100
+    pipewire_db = 60 * math.log10(pos)                 # what PipeWire hands over at that position: position ^ 3
+    rc, o = run("tone", 0, 1000, -20, pipewire_db, 0, 1, 0, taper=TAPER)
+    got = float(o.split()[0]) + 20 if rc == 0 and o else 99.0
+    want = 20 * TAPER * math.log10(pos)
+    verdict(abs(got - want) < 0.05 and abs(got - win) < 1.0,
+            f"slider at {pct:3d} %: {got:+6.2f} dB (PipeWire's own curve {pipewire_db:+6.1f}, Windows {win:+6.2f})")
+rc, o = run("tone", 0, 1000, -20, -18.06, 0, 1, 0, taper=3)
+verdict(rc == 0 and abs(float(o.split()[0]) + 20 + 18.06) < 0.05, "Taper 3 leaves the volume as PipeWire gives it")
 
 print("ALL OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

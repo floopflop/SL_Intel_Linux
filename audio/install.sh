@@ -48,7 +48,12 @@ TRIM_DB=$(( (DSP_VOLUME_STEP - 45) * 2 ))
 # The point: if the filter is ever missing, what reaches the speakers directly is quiet, not full level.
 RAW_VOLUME=0.064
 OUT_GAIN_DB=$(python3 -I -c "import math; print(round(-20 * math.log10($RAW_VOLUME), 4))")
-FIRST_VOLUME=0.35      # of the new sink on first install (cubic scale, as the desktop shows it)
+# The volume slider's curve. PipeWire's own is position^3: -18 dB half way, -36 dB at a quarter. Microsoft's
+# tuning was made for the slider of Windows, whose curve is close to position^1.75 (-10.5 dB half way,
+# -20 dB at a quarter, measured on Windows 10); its volume-dependent stages span the top 25 dB only. With
+# PipeWire's curve everything below half was too quiet to use. 3 gives PipeWire's curve back.
+TAPER=1.75
+FIRST_VOLUME=0.17      # slider position of the new sink on first install: -27 dB on the curve above
 # How far down the volume tables the lift follows, in dB below full volume (60 = all of Microsoft's).
 # Bass: all of it. Measured 2026-12-10 with a microphone: 100 to 320 Hz at -6 dBFS at the amplifier,
 # which is 1.5 dB under the highest level this setup can send, gave 2 to 7 % distortion, no buzz and no
@@ -178,8 +183,8 @@ cmd_status() {
 
 cmd_set() {
   [ $# = 2 ] || { echo "usage: $0 set NAME VALUE   (Enable, Trim, \"DSP highpass\", \"Bass limit\", \"Treble limit\", Stages)"; exit 1; }
-  case "$1" in Enable|Trim|"DSP highpass"|"Bass limit"|"Treble limit"|Stages) ;;
-    *) echo "no control named '$1'. The controls: Enable, Trim, \"DSP highpass\", \"Bass limit\", \"Treble limit\", Stages (spelled like this)"; exit 1;; esac
+  case "$1" in Enable|Trim|"DSP highpass"|"Bass limit"|"Treble limit"|Stages|Taper) ;;
+    *) echo "no control named '$1'. The controls: Enable, Trim, \"DSP highpass\", \"Bass limit\", \"Treble limit\", Stages, Taper (spelled like this)"; exit 1;; esac
   case "$2" in ''|*[!0-9.-]*) echo "the value has to be a number, not '$2'"; exit 1;; esac
   local id; id=$(pw-dump 2>/dev/null | python3 -I -c '
 import json, sys
@@ -216,9 +221,9 @@ kept() {   # $1 = control, $2 = default
 }
 
 write_configs() {
-  local raw=$1 c_enable c_hp c_bass c_treble c_stages
+  local raw=$1 c_enable c_hp c_bass c_treble c_stages c_taper
   c_enable=$(kept "Enable" 1.0); c_hp=$(kept "DSP highpass" 1.0); c_bass=$(kept "Bass limit" "${BASS_LIMIT}.0")
-  c_treble=$(kept "Treble limit" "${TREBLE_LIMIT}.0"); c_stages=$(kept "Stages" 31.0)
+  c_treble=$(kept "Treble limit" "${TREBLE_LIMIT}.0"); c_stages=$(kept "Stages" 31.0); c_taper=$(kept "Taper" "$TAPER")
   mkdir -p "$(dirname "$PLUGIN")" "$(dirname "$GRAPH")" "$(dirname "$WPCONF")"
   install -m 755 "$BUILD/sl7_speaker.so" "$PLUGIN.new" && mv -f "$PLUGIN.new" "$PLUGIN"
   cat > "$GRAPH" <<EOF
@@ -243,6 +248,7 @@ write_configs() {
                     "Bass limit"   = $c_bass    # dB below full volume down to which the bass lift follows (60 = all)
                     "Treble limit" = $c_treble
                     "Stages"       = $c_stages    # 1 EQ, 2 volume-dependent shelves, 4 compressor, 8 narrow-band limiters, 16 limiter
+                    "Taper"        = $c_taper    # the volume slider's curve: gain = position ^ this. 1.75 Windows, 3 PipeWire
                     "Output gain"  = $OUT_GAIN_DB # dB, the inverse of the raw speaker sink's fixed volume ($RAW_VOLUME)
                 }
             }
@@ -327,7 +333,12 @@ cmd_install() {
   # sink's saved volume goes down first, and only then is the filter put in place whose output gain makes
   # up for it. The other way round, an interruption in between left a filter with +24 dB in front of a
   # sink at its old volume for the next login.
-  local seeded
+  # The curve of the slider may change with this run (it was PipeWire's before there was a Taper). The
+  # loudness should not: note where the slider is and what curve it is on, to move it afterwards.
+  local seeded old_pct old_taper
+  old_pct=$(sink_percent)
+  old_taper=$(sed -n 's/^ *"Taper" *= *\([0-9][0-9.]*\).*/\1/p' "$GRAPH" 2>/dev/null | head -1) || old_taper=
+  if [ -z "$old_taper" ] && [ -f "$GRAPH" ]; then old_taper=3; fi
   stop_wireplumber
   seeded=$(edit_state "$RAW_VOLUME" "$FIRST_VOLUME" "$raw" default)
   write_configs "$raw"
@@ -341,8 +352,14 @@ cmd_install() {
     echo "the speakers still work, unprocessed and at a fixed low level; './audio/install.sh remove' goes back to the stock path"; exit 1
   fi
   # A first installation starts at a moderate volume. One that was there before keeps the volume it had.
-  local pct; pct=$(sink_percent)
+  local pct new_taper new_pct; pct=$(sink_percent)
   if [ -n "$seeded" ] && { [ -z "$pct" ] || [ "$pct" -gt 60 ]; }; then pactl set-sink-volume "$SINK" "$(python3 -I -c "print(int($FIRST_VOLUME*100))")%" || true; fi
+  new_taper=$(sed -n 's/^ *"Taper" *= *\([0-9][0-9.]*\).*/\1/p' "$GRAPH" | head -1)
+  if [ -z "$seeded" ] && [ -n "$old_pct" ] && [ -n "$old_taper" ] && [ -n "$new_taper" ] && [ "$old_taper" != "$new_taper" ]; then
+    new_pct=$(python3 -I -c "print(max(1, min(100, round(100 * ($old_pct / 100) ** ($old_taper / $new_taper)))))")
+    pactl set-sink-volume "$SINK" "${new_pct}%" || true
+    echo "the volume slider follows a new curve: it now reads ${new_pct}% for the loudness it had at ${old_pct}%"
+  fi
   # The speakers' output has to be the new sink. A default that points at the raw sink (which WirePlumber
   # still sees) would play around the plugin: quiet, unprocessed, and deaf to the volume keys.
   if [ "$(pactl get-default-sink 2>/dev/null || true)" = "$raw" ]; then pactl set-default-sink "$SINK" || true; fi

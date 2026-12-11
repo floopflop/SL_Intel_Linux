@@ -226,7 +226,11 @@ descriptor too; the firmware acknowledges it and ignores it.
 the sound through with only the volume applied, to compare), `Bass limit` and `Treble limit` (60 and 15:
 how many dB below full volume the bass and treble lift keep following the volume; 60 is all of
 Microsoft's lift, 0 none; raise `Treble limit` for a brighter sound at low volume), `DSP highpass` (1 while the sound card's DSP keeps its 100 Hz high-pass) and `Stages`
-(bit mask: 1 EQ, 2 shelves, 4 compressor, 8 narrow-band limiters, 16 limiter). `Trim` (-4: the
+(bit mask: 1 EQ, 2 shelves, 4 compressor, 8 narrow-band limiters, 16 limiter). `Taper` (1.75) is the curve of
+the volume slider: the gain is the slider's position to that power. PipeWire's own curve is the cube
+(3), which is -18 dB half way and -36 dB at a quarter; Windows, for whose slider Microsoft made the
+tuning, is close to 1.75 (-10.5 dB and -20 dB), and the tuning's volume-dependent stages only span the
+top 25 dB. With 3 everything below half is too quiet to use. `Trim` (-4: the
 attenuation applied after the plugin by the DSP volume) and `Output gain` (the inverse of the raw sink's
 fixed volume) must match what the installer set up; leave them to it. `./audio/install.sh set Enable 0`
 changes a control on the running filter until the next login; edit the file and run

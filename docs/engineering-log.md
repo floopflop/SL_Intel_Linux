@@ -1874,3 +1874,37 @@ Left as it is: the one slow three-finger start in which libinput's log shows a s
 the start scale of 2 hands over to the swipe scale of 0.6 after 2 mm of travel.
 Not known until the next recording: whether libinput now ends those eight right after their last
 motion. The simulator says the finger count no longer changes, which is what silenced it.
+
+## 2026-12-11 evening: the speaker volume slider is on the wrong curve
+
+User: "I suspect the volume range is set to the wrong taper, because anything under half-way is too
+quiet/silent."
+
+He is right, and the tuning file says so itself. The sink's volume reaches the plugin as PipeWire
+means it, the cube of the slider's position: -18 dB half way, -36 dB at a quarter, -60 dB at a tenth.
+Microsoft's volume-dependent stages (low shelf, notch, high shelf, compressor) have ten sets each, 2.5 or
+2.75 dB apart, down to -22.5 and -24.75 dB: the tuning expects the useful range of the slider within
+the top 25 dB. On PipeWire's curve that is the top fifth of the slider (above 39 %).
+The curve of Windows is not published ("the curve hasn't exposed to users and the shape of the curve
+might change", Microsoft Q&A), but it has been read out: a table from IAudioEndpointVolume on Windows 10
+(software volume, range -96 dB) gives -1.60 dB at 90 %, -5.41 at 70, -10.51 at 50, -20.40 at 25, -34.75 at
+10, -48.28 at 4, and a Windows 11 machine with a range of -63.5 dB reports -10.30 dB at 50 %. That is
+position^1.75 within 0.7 dB everywhere (the exponent that fits each point is 1.71 to 1.75). On it the
+tuning's sets span the slider from 23 % up.
+The old stock path hid this: its compressor added 13.7 dB to everything quiet, so the lower half of
+the slider was loud enough. The plugin has no such make-up, on purpose.
+
+Fix: a `Taper` control in the plugin. The slider's position is taken back out of the volume
+(cube root) and raised to the taper, 1.75; 3 is PipeWire's curve again. The volume-dependent stages
+follow the resulting gain, as they did before. `audio/install.sh` writes it to the tuning file, keeps a
+value that was changed there, and on the run that changes the curve moves the slider so that the
+loudness stays what it was (76 % becomes 62 %, 50 % becomes 30 %), saying so. A first installation
+starts at 17 %, the -27 dB that 35 % used to be. `audio/measure.py` converts its levels with the
+installed taper.
+Checks: new section 6 of `check.py` (the gain at 90, 70, 50, 25, 10 and 4 % of the slider is that of
+position^1.75 within 0.05 dB and within 1 dB of the Windows table; taper 3 leaves the volume alone);
+58 checks pass, the other 51 unchanged because the harness runs them at taper 3. The installer's part
+on copies: default for a tuning file without the control, a changed value kept, the slider conversion.
+Nothing was installed or played by me.
+Not known: the volume range and curve of this laptop's own endpoint under Windows 11.
+On the machine (user, after `./audio/install.sh`): "Much better".
