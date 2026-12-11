@@ -4,6 +4,8 @@
  *   harness resp  CH VOL_DB TRIM DSPHP MASK BASSLIM TREBLIM F...   small-signal gain (dB) per frequency
  *   harness tone  CH FREQ IN_DB VOL_DB TRIM DSPHP MASK             steady-state level of a sine (dBFS)
  *   harness stress SECONDS SEED                                    hostile input; peak, finiteness, speed
+ *   harness regrow WAVE FREQ IN_DB ENABLE TRIM                     what the DSP's high-pass after the plugin does
+ *                                                                  to the peak: WAVE 0 sine, 1 square, 2 sawtooth
  */
 #include <stdio.h>
 #include <time.h>
@@ -133,6 +135,46 @@ int main(int argc, char **argv)
 		       100.0 * ((b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) * 1e-9) / ((double)total / FS));
 		t.d->cleanup(t.h);
 		return pk <= ceil * 1.000001 && bad == 0 ? 0 : 1;
+	}
+	if (argc == 7 && !strcmp(argv[1], "regrow")) {
+		/* The sound card's DSP sits behind the plugin: its speaker volume (TRIM dB), then its 100 Hz
+		 * high-pass (2nd order, modelled as a Butterworth). The plugin's ceiling holds in front of that
+		 * filter, and a high-pass behind a limiter lets peaks grow again: a flat top that the limiter
+		 * made sags towards zero, and the next edge starts from there. Prints the peak in dBFS before
+		 * and after the high-pass, full volume, over the last two of three seconds. */
+		inst_t t;
+		static float buf[2][256];
+		int wave = atoi(argv[2]);
+		double f = atof(argv[3]), amp = pow(10, atof(argv[4]) / 20), trim = pow(10, atof(argv[6]) / 20);
+		double pk_in = 0, pk_out = 0;
+		coef_t hp = design(F_HP, 100.0, M_SQRT1_2, FS);
+		state_t st[2];
+		long n = 0, total = 3 * FS, i;
+		memset(st, 0, sizeof st);
+		make(&t, FS);
+		t.ctl[P_ENABLE] = (float)atof(argv[5]);
+		t.d->connect_port(t.h, P_IN_L, buf[0]); t.d->connect_port(t.h, P_IN_R, buf[1]);
+		t.d->connect_port(t.h, P_OUT_L, buf[0]); t.d->connect_port(t.h, P_OUT_R, buf[1]);
+		while (n < total) {
+			for (i = 0; i < 256; i++) {
+				double ph = fmod(f * (double)(n + i) / FS, 1.0), s;
+				s = wave == 0 ? sin(2 * M_PI * ph) : wave == 1 ? (ph < 0.5 ? 1.0 : -1.0) : 2 * ph - 1;
+				buf[0][i] = buf[1][i] = (float)(amp * s);
+			}
+			t.d->run(t.h, 256);
+			for (i = 0; i < 256; i++, n++) {
+				int c;
+				for (c = 0; c < 2; c++) {
+					double x = buf[c][i] * trim, y = bq(&hp, &st[c], x);
+					if (n < FS) continue;
+					if (fabs(x) > pk_in) pk_in = fabs(x);
+					if (fabs(y) > pk_out) pk_out = fabs(y);
+				}
+			}
+		}
+		printf("%.3f %.3f\n", dbv(pk_in), dbv(pk_out));
+		t.d->cleanup(t.h);
+		return 0;
 	}
 	fprintf(stderr, "usage: see the comment at the top of harness.c\n");
 	return 2;

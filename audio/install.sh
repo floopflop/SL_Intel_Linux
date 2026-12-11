@@ -5,7 +5,8 @@
 #   ./audio/install.sh status     what is active
 #   ./audio/install.sh remove     back to the stock speaker path
 #   ./audio/install.sh set NAME VALUE   change a control of the running filter until the next restart, e.g.
-#                                 set Enable 0 (volume only, to compare), set "Bass limit" 60 (Microsoft's full lift)
+#                                 set Enable 0 (volume only, to compare), set "Treble limit" 60 (Microsoft's full treble lift)
+# Running it again keeps what you changed in the tuning file and the volume you had.
 #
 # What it sets up (docs/engineering-log.md, 2026-12-10, has the reasoning):
 #   - sl7_speaker.so, a LADSPA plugin built here from Microsoft's SurfaceAPO_<model>.json (downloaded from
@@ -19,6 +20,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" != 0 ] || { echo "run this as your own user, without sudo: PipeWire and its settings are per user"; exit 1; }
+command -v python3 >/dev/null || { echo "python3 is needed"; exit 1; }   # used a few lines down already
 
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/sl7-driverpack
 BUILD=$CACHE/build
@@ -34,8 +36,10 @@ TITLE="Surface Laptop Speakers"
 DRC_SWITCH='Post Mixer Speaker Playback DRC switch'
 DSP_VOLUME='Post Mixer Speaker Playback Volume'
 # The stock path (100 Hz high-pass, compressor at -30 dB, 10:1, +13.7 dB make-up) puts at most about
-# -4.1 dBFS on the amplifier. The plugin's limiter stops at -0.5 dBFS, so 4 dB of DSP attenuation keeps
-# the peak where it was. The amplifier runs without its Windows protection firmware; do not raise this
+# -4.1 dBFS on the amplifier. The plugin's limiter stops at -0.5 dBFS, and the plugin holds the same
+# ceiling for what the DSP's high-pass makes of its output afterwards (hp_guard in sl7_speaker.c: without
+# it, hard-clipped bass came out of that filter up to 7 dB higher). So 4 dB of DSP attenuation keeps the
+# peak at -4.5 dBFS. The amplifier runs without its Windows protection firmware; do not raise this
 # without measuring. One step of the control is 2 dB, 45 is 0 dB.
 DSP_VOLUME_STEP=43
 TRIM_DB=$(( (DSP_VOLUME_STEP - 45) * 2 ))
@@ -46,14 +50,15 @@ RAW_VOLUME=0.064
 OUT_GAIN_DB=$(python3 -I -c "import math; print(round(-20 * math.log10($RAW_VOLUME), 4))")
 FIRST_VOLUME=0.35      # of the new sink on first install (cubic scale, as the desktop shows it)
 # How far down the volume tables the lift follows, in dB below full volume (60 = all of Microsoft's).
-# Bass: all of it. Measured 2026-12-10 with a microphone: 100 to 320 Hz at the highest level this setup
-# can send (-6 dBFS at the amplifier) gave 2 to 7 % distortion, no buzz and no compression.
+# Bass: all of it. Measured 2026-12-10 with a microphone: 100 to 320 Hz at -6 dBFS at the amplifier,
+# which is 1.5 dB under the highest level this setup can send, gave 2 to 7 % distortion, no buzz and no
+# compression. The last 1.5 dB were not measured.
 # Treble: 15, which measured level with the midrange at the listening position; Microsoft's full shelf
 # adds another 2 to 3.5 dB above 8 kHz. That one is taste: ./audio/install.sh set "Treble limit" 60
 BASS_LIMIT=60
 TREBLE_LIMIT=15
 
-mixer_get() { amixer -D "hw:$CARD" cget name="$1" 2>/dev/null | sed -n 's/^ *: values=//p'; }
+mixer_get() { amixer -D "hw:$CARD" cget name="$1" 2>/dev/null | sed -n 's/^ *: values=//p' || true; }   # empty when there is no such card or no amixer
 mixer_set() { amixer -q -D "hw:$CARD" cset name="$1" "$2"; }
 have_card() { [ -n "$(mixer_get "$DRC_SWITCH")" ]; }
 
@@ -100,10 +105,14 @@ for o in json.load(sys.stdin):
 # WirePlumber's saved volumes. Only safe to edit while WirePlumber is stopped (it rewrites them).
 #   $1 = raw speaker route volume to store, or "" to leave it
 #   $2 = volume for our sink if it has none stored yet, or "" to leave it
+#   $3 = node.name of the raw speaker sink (for the card whose route is meant), $4 = "default" to make our
+#        sink the stored default where the raw sink was, "undefault" for the reverse, "" to leave it
+# Prints "seeded" when it stored a volume for our sink, which then had none.
 edit_state() {
-  python3 -I - "$STATE" "$1" "$2" "$TITLE" <<'EOF'
+  python3 -I - "$STATE" "$1" "$2" "$TITLE" "${3:-}" "${4:-}" "$SINK" <<'EOF'
 import os, re, sys
-state, raw, ours, title = sys.argv[1:5]
+state, raw, ours, title, raw_sink, default, sink = sys.argv[1:8]
+card = "alsa_card." + raw_sink.removeprefix("alsa_output.").removesuffix(".HiFi__Speaker__sink") if raw_sink else None
 def rw(name, fn):
     path = os.path.join(state, name)
     lines = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else ["[%s]" % name]
@@ -112,14 +121,24 @@ def rw(name, fn):
     open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
 if raw:
     def routes(lines):
-        pat = re.compile(r'^(alsa_card\..*:output:.*Speaker=.*"channelVolumes":)\[[^\]]*\](.*)$')
+        # the speaker route of this sound card, not of any card that has a route called Speaker
+        who = re.escape(card) if card else r'alsa_card\..*sof_sdw[^:]*'
+        pat = re.compile(r'^(' + who + r':output:.*Speaker=.*"channelVolumes":)\[[^\]]*\](.*)$')
         return [pat.sub(lambda m: "%s[%s, %s]%s" % (m.group(1), raw, raw, m.group(2)), l) for l in lines]
     rw("default-routes", routes)
+if default and raw_sink and os.path.exists(os.path.join(state, "default-nodes")):
+    # A default sink that the user once chose outranks every priority. If that is the raw speaker sink,
+    # which is hidden from applications but not from WirePlumber, sound would go around the plugin.
+    old, new = (raw_sink, sink) if default == "default" else (sink, raw_sink)
+    def nodes(lines):
+        return [l[:l.index("=") + 1] + new if "audio.sink" in l.split("=", 1)[0] and l.split("=", 1)[-1].strip() == old else l for l in lines]
+    rw("default-nodes", nodes)
 if ours:
     key = "Audio/Sink:media.name:" + title.replace(" ", "\\s")
     def props(lines):
         if any(l.startswith(key + "=") for l in lines):
             return lines
+        print("seeded")
         v = float(ours) ** 3
         return lines + ['%s={"volume":1.000000, "mute":false, "channelVolumes":[%.6f, %.6f], "channelMap":["FL", "FR"]}' % (key, v, v)]
     rw("stream-properties", props)
@@ -127,9 +146,17 @@ EOF
 }
 
 sink_present() { pactl list sinks short 2>/dev/null | awk '{print $2}' | grep -qx "$SINK"; }
-sink_percent() { pactl get-sink-volume "$SINK" 2>/dev/null | grep -oE '[0-9]+%' | head -1 | tr -d %; }
+sink_percent() { pactl get-sink-volume "$SINK" 2>/dev/null | grep -oE '[0-9]+%' | head -1 | tr -d % || true; }
 wait_for() { local i; for i in $(seq 1 40); do "$@" && return 0; sleep 0.25; done; return 1; }
-playing() { [ -n "$(pactl list sink-inputs short 2>/dev/null)" ]; }
+# a stream that is paused (corked) is listed too, and is no reason to refuse
+playing() { pactl list sink-inputs 2>/dev/null | grep -q 'Corked: no'; }
+
+# WirePlumber is stopped while its saved state is edited. Whatever ends the script in between (an error
+# under set -e, Ctrl-C) must not leave the session without it: no sound and no camera until it is started.
+WP_STOPPED=
+stop_wireplumber() { systemctl --user stop wireplumber; WP_STOPPED=1; }
+start_wireplumber() { systemctl --user start wireplumber; WP_STOPPED=; }
+trap 'if [ -n "$WP_STOPPED" ]; then echo "starting WirePlumber again"; systemctl --user start wireplumber || true; fi' EXIT
 
 cmd_status() {
   if ! have_card; then echo "audio: no $CARD sound card with the SOF speaker controls"; return; fi
@@ -151,12 +178,16 @@ cmd_status() {
 
 cmd_set() {
   [ $# = 2 ] || { echo "usage: $0 set NAME VALUE   (Enable, Trim, \"DSP highpass\", \"Bass limit\", \"Treble limit\", Stages)"; exit 1; }
-  local id; id=$(pw-dump | python3 -I -c '
+  case "$1" in Enable|Trim|"DSP highpass"|"Bass limit"|"Treble limit"|Stages) ;;
+    *) echo "no control named '$1'. The controls: Enable, Trim, \"DSP highpass\", \"Bass limit\", \"Treble limit\", Stages (spelled like this)"; exit 1;; esac
+  case "$2" in ''|*[!0-9.-]*) echo "the value has to be a number, not '$2'"; exit 1;; esac
+  local id; id=$(pw-dump 2>/dev/null | python3 -I -c '
 import json, sys
 for o in json.load(sys.stdin):
-    if ((o.get("info") or {}).get("props") or {}).get("node.name") == sys.argv[1]: print(o["id"])' "$SINK")
+    if ((o.get("info") or {}).get("props") or {}).get("node.name") == sys.argv[1]: print(o["id"])' "$SINK" 2>/dev/null) || id=
   [ -n "$id" ] || { echo "the $SINK sink is not running"; exit 1; }
-  pw-cli set-param "$id" Props "{ params = [ \"sl7:$1\" $2 ] }" >/dev/null 2>&1 && echo "sl7:$1 = $2 (until WirePlumber restarts; edit $GRAPH to keep it)"
+  if pw-cli set-param "$id" Props "{ params = [ \"sl7:$1\" $2 ] }" >/dev/null 2>&1; then echo "sl7:$1 = $2 (until WirePlumber restarts; edit $GRAPH to keep it)"
+  else echo "could not set sl7:$1 on the running filter (pw-cli failed)"; exit 1; fi
 }
 
 build() {
@@ -174,8 +205,20 @@ build() {
   echo "  $(grep -c '^  ok' "$BUILD/check.log") checks passed"
 }
 
+# The value a control has in the tuning file that is installed now, or the default: the README tells
+# people to edit that file, so writing it again must not undo them. Trim and Output gain are not kept,
+# they have to match what this script sets up.
+kept() {   # $1 = control, $2 = default
+  local v; v=$(sed -n "s/^ *\"$1\" *= *\(-\{0,1\}[0-9][0-9.]*\).*/\1/p" "$GRAPH" 2>/dev/null | head -1) || v=
+  case "$v" in ''|*[!0-9.-]*) v=$2;; esac
+  [ "$v" = "$2" ] || echo "  keeping your setting: $1 = $v (the default is $2)" >&2
+  echo "$v"
+}
+
 write_configs() {
-  local raw=$1
+  local raw=$1 c_enable c_hp c_bass c_treble c_stages
+  c_enable=$(kept "Enable" 1.0); c_hp=$(kept "DSP highpass" 1.0); c_bass=$(kept "Bass limit" "${BASS_LIMIT}.0")
+  c_treble=$(kept "Treble limit" "${TREBLE_LIMIT}.0"); c_stages=$(kept "Stages" 31.0)
   mkdir -p "$(dirname "$PLUGIN")" "$(dirname "$GRAPH")" "$(dirname "$WPCONF")"
   install -m 755 "$BUILD/sl7_speaker.so" "$PLUGIN.new" && mv -f "$PLUGIN.new" "$PLUGIN"
   cat > "$GRAPH" <<EOF
@@ -194,12 +237,12 @@ write_configs() {
                 plugin = "$PLUGIN"
                 label  = sl7_speaker
                 control = {
-                    "Enable"       = 1.0     # 0 = volume only, to compare
+                    "Enable"       = $c_enable     # 0 = volume only, to compare
                     "Trim"         = ${TRIM_DB}.0    # dB applied after the plugin by the DSP's speaker volume
-                    "DSP highpass" = 1.0     # the DSP keeps its 100 Hz high-pass, so Microsoft's two are skipped
-                    "Bass limit"   = ${BASS_LIMIT}.0    # dB below full volume down to which the bass lift follows (60 = all)
-                    "Treble limit" = ${TREBLE_LIMIT}.0
-                    "Stages"       = 31.0    # 1 EQ, 2 volume-dependent shelves, 4 compressor, 8 narrow-band limiters, 16 limiter
+                    "DSP highpass" = $c_hp     # the DSP keeps its 100 Hz high-pass, so Microsoft's two are skipped
+                    "Bass limit"   = $c_bass    # dB below full volume down to which the bass lift follows (60 = all)
+                    "Treble limit" = $c_treble
+                    "Stages"       = $c_stages    # 1 EQ, 2 volume-dependent shelves, 4 compressor, 8 narrow-band limiters, 16 limiter
                     "Output gain"  = $OUT_GAIN_DB # dB, the inverse of the raw speaker sink's fixed volume ($RAW_VOLUME)
                 }
             }
@@ -272,28 +315,37 @@ EOF
 }
 
 cmd_install() {
+  for t in pw-dump pw-cli pactl amixer python3 gcc curl; do command -v "$t" >/dev/null || { echo "$t is needed (sudo ./install.sh deps installs what this needs on Fedora)"; exit 1; }; done
+  command -v 7z >/dev/null || command -v 7zz >/dev/null || command -v 7za >/dev/null || { echo "7z is needed to unpack Microsoft's driver pack (Fedora: sudo dnf install 7zip)"; exit 1; }
   have_card || { echo "no $CARD sound card with '$DRC_SWITCH': this is for the Surface Laptop 7 with Intel on the SOF SoundWire driver"; exit 1; }
-  for t in pw-dump pw-cli pactl amixer python3; do command -v "$t" >/dev/null || { echo "$t is needed"; exit 1; }; done
   [ -f /usr/share/wireplumber/scripts/node/software-dsp.lua ] || { echo "this WirePlumber has no software-DSP hook (needs 0.5 or later)"; exit 1; }
-  local raw; raw=$(raw_sink); [ -n "$raw" ] || { echo "cannot find the sound card's PipeWire device; is PipeWire running?"; exit 1; }
+  local raw; raw=$(raw_sink 2>/dev/null) || raw=
+  [ -n "$raw" ] || { echo "cannot find the sound card's PipeWire device; is PipeWire running? (run this in your desktop session, not over ssh or from a text console)"; exit 1; }
   build
   if playing; then echo "something is playing audio. Pause it and run this again: the speaker sink is recreated."; exit 1; fi
+  # Everything from here to the start of WirePlumber happens while it is stopped, in this order: the raw
+  # sink's saved volume goes down first, and only then is the filter put in place whose output gain makes
+  # up for it. The other way round, an interruption in between left a filter with +24 dB in front of a
+  # sink at its old volume for the next login.
+  local seeded
+  stop_wireplumber
+  seeded=$(edit_state "$RAW_VOLUME" "$FIRST_VOLUME" "$raw" default)
   write_configs "$raw"
   systemctl --user daemon-reload
-  systemctl --user enable sl7-speaker-mixer.service 2>/dev/null      # the same two settings again at each login
+  systemctl --user enable sl7-speaker-mixer.service 2>/dev/null || true     # the same two settings again at each login
   mixer_set "$DRC_SWITCH" off
   mixer_set "$DSP_VOLUME" "$DSP_VOLUME_STEP,$DSP_VOLUME_STEP"
-  # WirePlumber's saved volumes are edited while it is stopped: the raw sink gets its fixed low volume and
-  # the new sink a moderate one, before either exists.
-  systemctl --user stop wireplumber
-  edit_state "$RAW_VOLUME" "$FIRST_VOLUME"
-  systemctl --user start wireplumber
+  start_wireplumber
   if ! wait_for sink_present; then
     echo "the filter sink did not appear: journalctl --user -u wireplumber -b | grep -i -e filter -e ladspa -e dsp"
     echo "the speakers still work, unprocessed and at a fixed low level; './audio/install.sh remove' goes back to the stock path"; exit 1
   fi
+  # A first installation starts at a moderate volume. One that was there before keeps the volume it had.
   local pct; pct=$(sink_percent)
-  if [ -z "$pct" ] || [ "$pct" -gt 60 ]; then pactl set-sink-volume "$SINK" "$(python3 -I -c "print(int($FIRST_VOLUME*100))")%"; fi
+  if [ -n "$seeded" ] && { [ -z "$pct" ] || [ "$pct" -gt 60 ]; }; then pactl set-sink-volume "$SINK" "$(python3 -I -c "print(int($FIRST_VOLUME*100))")%" || true; fi
+  # The speakers' output has to be the new sink. A default that points at the raw sink (which WirePlumber
+  # still sees) would play around the plugin: quiet, unprocessed, and deaf to the volume keys.
+  if [ "$(pactl get-default-sink 2>/dev/null || true)" = "$raw" ]; then pactl set-default-sink "$SINK" || true; fi
   # the saved state normally has it already; this covers a machine whose speaker volume was never saved
   wait_for raw_route_volume "$RAW_VOLUME" || echo "NOTE: could not check the raw speaker volume (headphones plugged in?); './audio/install.sh status' verifies it later"
   echo "installed. Output device: $TITLE, volume $(sink_percent)%."
@@ -302,14 +354,14 @@ cmd_install() {
 
 cmd_remove() {
   if playing; then echo "something is playing audio. Pause it and run this again."; exit 1; fi
-  local pct; pct=$(sink_percent || true)
-  systemctl --user stop wireplumber
+  local pct raw; pct=$(sink_percent); raw=$(raw_sink 2>/dev/null) || raw=
+  stop_wireplumber
   # the raw sink becomes the output again: give it a low volume before anything can play through it
-  edit_state 0.004096 ""
+  edit_state 0.004096 "" "$raw" undefault >/dev/null
   systemctl --user disable sl7-speaker-mixer.service 2>/dev/null || true
   rm -f "$WPCONF" "$GRAPH" "$PLUGIN" "$UNIT"; systemctl --user daemon-reload; rmdir "$(dirname "$GRAPH")" "$(dirname "$PLUGIN")" 2>/dev/null || true
-  if have_card; then mixer_set "$DRC_SWITCH" on; mixer_set "$DSP_VOLUME" 45,45; fi
-  systemctl --user start wireplumber
+  if have_card; then mixer_set "$DRC_SWITCH" on || true; mixer_set "$DSP_VOLUME" 45,45 || true; fi
+  start_wireplumber
   echo "removed: stock speaker path, DSP compressor on, speaker volume set to 16%${pct:+ (the processed sink was at $pct%)}"
 }
 

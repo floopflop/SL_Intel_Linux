@@ -54,6 +54,7 @@ enum {
 
 #define TICK 16          /* samples per control update */
 #define SUB_HP_HZ 35.0   /* our own high-pass when the DSP already applies its 100 Hz one */
+#define DSP_HP_HZ 100.0  /* that one: 2nd-order Butterworth (SOF's highpass_100hz_0db_48khz) */
 #define NBANDS 4
 #define NCR (TUN_CRYSTAL_N > 0 ? TUN_CRYSTAL_N : 1)
 
@@ -67,6 +68,32 @@ static inline double bq(const coef_t *c, state_t *s, double x)
 	s->z1 = c->b1 * x - c->a1 * y + s->z2;
 	s->z2 = c->b2 * x - c->a2 * y;
 	return y;
+}
+
+/* The ceiling behind a high-pass.
+ *
+ * The sound card's DSP filters what leaves the plugin (its 100 Hz high-pass comes after us), and a
+ * high-pass behind a ceiling lets peaks grow again: the flat top that the ceiling made sags towards
+ * zero in the filter, and the next edge starts from there. A full-scale 100 Hz square wave leaves
+ * that filter 7.2 dB above the ceiling. The stock path had its compressor behind the filter and
+ * never put more than -4.1 dBFS on the amplifier, which runs without its protection firmware here.
+ *
+ * So the plugin runs a copy of that filter on its own output and keeps the copy's output under
+ * the ceiling too: where a sample would take it over, the sample is moved just far enough that it
+ * does not. For anything but hard-clipped bass this never happens and the signal passes untouched.
+ * x is at most `ceil` in magnitude on entry and on return. */
+static inline double hp_guard(const coef_t *c, state_t *s, double x, double ceil)
+{
+	double y = c->b0 * x + s->z1;
+	if (y > ceil || y < -ceil) {
+		y = y > 0 ? ceil : -ceil;
+		x = (y - s->z1) / c->b0;
+		if (x > ceil) x = ceil; else if (x < -ceil) x = -ceil;
+		y = c->b0 * x + s->z1;
+	}
+	s->z1 = c->b1 * x - c->a1 * y + s->z2;
+	s->z2 = c->b2 * x - c->a2 * y;
+	return x;
 }
 
 static coef_t from5(const double *v)
@@ -145,6 +172,8 @@ typedef struct {
 	state_t s_hp[2][TUN_HP_N > 0 ? TUN_HP_N : 1];
 	coef_t c_sub;
 	state_t s_sub[2];
+	coef_t c_dsp;            /* a copy of the DSP's high-pass, to know what it makes of our output */
+	state_t s_dsp[2];
 
 	coef_t c_ls[TUN_LS_STAGES][2], c_pn[TUN_PN_STAGES][2], c_hs[TUN_HS_STAGES][2];
 	state_t s_ls[TUN_LS_STAGES][2], s_pn[TUN_PN_STAGES][2], s_hs[TUN_HS_STAGES][2];
@@ -367,6 +396,8 @@ static void run(LADSPA_Handle h, unsigned long count)
 			y = dry[c] + p->en * (wet - dry[c]);
 			/* nothing leaves above the limit, whatever the stage mask says */
 			if (y > p->ceil) y = p->ceil; else if (y < -p->ceil) y = -p->ceil;
+			/* nor behind the DSP's high-pass, enabled or not */
+			if (dsp_hp) y = hp_guard(&p->c_dsp, &p->s_dsp[c], y, p->ceil);
 			out[c][i] = (LADSPA_Data)(y * og);
 		}
 		p->dpos = (p->dpos + 1) % p->D;
@@ -379,6 +410,7 @@ static void reset(sl7_t *p)
 	int j, c;
 	memset(p->s_static, 0, sizeof(p->s_static)); memset(p->s_hp, 0, sizeof(p->s_hp));
 	memset(p->s_sub, 0, sizeof(p->s_sub));
+	memset(p->s_dsp, 0, sizeof(p->s_dsp));
 	memset(p->s_ls, 0, sizeof(p->s_ls)); memset(p->s_pn, 0, sizeof(p->s_pn)); memset(p->s_hs, 0, sizeof(p->s_hs));
 	memset(p->xs, 0, sizeof(p->xs)); memset(p->s_cr, 0, sizeof(p->s_cr));
 	for (j = 0; j < NBANDS; j++) {
@@ -409,6 +441,7 @@ static LADSPA_Handle instantiate(const LADSPA_Descriptor *d, unsigned long rate)
 	p->vol_c = 1.0 - exp(-1.0 / (TUN_VOL_TRANSITION_MS * 1e-3 / 4.0 * p->fs));   /* settles within the transition time */
 	p->en_c = 1.0 - exp(-1.0 / (0.015 * p->fs));
 	p->c_sub = design(F_HP, SUB_HP_HZ, M_SQRT1_2, p->fs);
+	p->c_dsp = design(F_HP, DSP_HP_HZ, M_SQRT1_2, p->fs);
 	for (c = 0; c < 2; c++) {
 		for (j = 0; j < TUN_STATIC_N; j++) p->c_static[c][j] = from5(tun_static[c][j]);
 		for (j = 0; j < TUN_HP_N; j++) p->c_hp[c][j] = from5(tun_hp[c][j]);

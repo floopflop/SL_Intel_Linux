@@ -35,19 +35,33 @@ def subsystem_id():
     return None
 
 
+def pack_version(url):
+    """Sort key for the packs on the page: the numbers in the file name (Windows build, then pack version).
+    The rest of the URL is a GUID that says nothing about which pack is newer."""
+    return [int(n) for n in re.findall(r"\d+", url.rsplit("/", 1)[-1])]
+
+
 def download(dest_dir):
+    if not shutil.which("curl"):
+        raise SystemExit("curl not found")
     os.makedirs(dest_dir, exist_ok=True)
     page = subprocess.run(["curl", "-sL", "--max-time", "60", "-A", UA, PAGE], capture_output=True, text=True, check=True).stdout
-    urls = sorted(set(re.findall(r'https://download\.microsoft\.com/download/[^"\\ ]+?\.msi', page)))
+    urls = sorted(set(re.findall(r'https://download\.microsoft\.com/download/[^"\\ ]+?\.msi', page)), key=pack_version)
     if not urls:
         raise SystemExit(f"no .msi link found on {PAGE}; download the pack by hand and pass --msi")
     url = urls[-1]
+    if len(urls) > 1:
+        print("packs on the page: " + ", ".join(u.rsplit("/", 1)[-1] for u in urls) + "; taking the last", file=sys.stderr)
     out = os.path.join(dest_dir, url.rsplit("/", 1)[-1])
-    if os.path.exists(out) and os.path.getsize(out) > 100 << 20:
+    if os.path.exists(out):
         print(f"using cached {out}", file=sys.stderr)
         return out
-    print(f"downloading {url}", file=sys.stderr)
-    subprocess.run(["curl", "-L", "--fail", "--retry", "3", "-C", "-", "-A", UA, "-o", out, url], check=True)
+    # Into a .part file that gets its name only when it is complete: a download that was interrupted is
+    # then continued by the next run, not taken for the whole pack.
+    part = out + ".part"
+    print(f"downloading {url}" + (" (continuing)" if os.path.exists(part) else ""), file=sys.stderr)
+    subprocess.run(["curl", "-L", "--fail", "--retry", "3", "-C", "-", "-A", UA, "-o", part, url], check=True)
+    os.replace(part, out)
     return out
 
 
@@ -106,11 +120,15 @@ def msi_tables(streams):
     return {f[0]: f"{dirpath(comps.get(f[1], ''))}/{longname(f[2])}" for f in files}
 
 
-def sevenzip(*args):
+def sevenzip_exe():
     exe = shutil.which("7z") or shutil.which("7zz") or shutil.which("7za")
     if not exe:
         raise SystemExit("7z not found (Fedora: sudo dnf install 7zip)")
-    subprocess.run([exe, *args], check=True, stdout=subprocess.DEVNULL)
+    return exe
+
+
+def sevenzip(*args):
+    subprocess.run([sevenzip_exe(), *args], check=True, stdout=subprocess.DEVNULL)
 
 
 def extract(msi, dest):
@@ -149,8 +167,17 @@ def main():
     sub = (a.subsystem or subsystem_id() or "").upper()
     target = os.path.join(a.dest, "apoextension", f"SurfaceAPO_{sub}.json")
     if not os.path.exists(target) or a.msi:
+        sevenzip_exe()                      # before 0.9 GB are downloaded, not after
         msi = a.msi or download(os.path.join(CACHE, "msi"))
-        files = extract(msi, a.dest)
+        try:
+            files = extract(msi, a.dest)
+        except subprocess.CalledProcessError:
+            if a.msi:
+                raise SystemExit(f"7z could not unpack {msi}: not a complete driver pack?")
+            # a pack from before downloads went to a .part file may be a download that was cut off
+            os.remove(msi)
+            raise SystemExit(f"7z could not unpack the cached pack {msi} (an interrupted download?). "
+                             "It was removed; run this again to download it afresh.")
         print("extracted: " + ", ".join(os.path.basename(f) for f in files), file=sys.stderr)
         if a.drop_msi and not a.msi:
             os.remove(msi)

@@ -1529,3 +1529,221 @@ repository's default is ClickForce 110, adaptive, HapticIntensity unset. `tools/
 root tool that talks to the device directly.
 Lesson: the setting that a descriptor advertises and the firmware ignores (110, 150, 190 g) was a true
 description of the feature and a false description of the interface; the numbers were the lead.
+
+## 2026-12-11 afternoon: code review of the whole repository; a flat thumb that cannot click, a pointer that dies under a resting palm
+
+Request: a code review of all the work in this repository. Four passes (the click commit; the speaker
+commit; the touchpad work before it; installer, kernel, camera, terminal), 60 findings, 30 marked
+important, none fixed by the review itself. The two that asked for a test on the pad were tested first.
+
+User, on the pad (110 g, adaptive): "A fully flat thumb indeed doesn't click properly, or click-drag.
+Pointer movement while palm is resting on pad is intermittent. The more palm, the more likely it doesn't
+work, but it's not 100% consistent."
+
+Recording: `sudo tools/capture-feel.py palm` (new: twelve prompted phases with thumbs and palms, about
+three minutes), made with `sl7-touchpad adaptive off` so that everything clicks. 12,054 reports.
+What the contact finder sees (length of the contact, its long axis):
+- thumb tip, clicking: 1.2 to 1.8 cm. Accepted throughout.
+- thumb laid flat: 1.9 cm at rest (60 g), 2.0 to 2.3 cm pressed (up to 570 g), 1.1 to 1.4 cm wide, always
+  more than 2.5 cm from the left and right edge. The validator rejects it once it passes SizeMax = 2.0 cm,
+  and the rejection sticks until it lifts: 70 to 97 % of the frames of a press.
+- heel of the hand: 2.4 to 15 cm, often two contacts, sometimes one degenerate blob of 40 to 70 cm that
+  counts as unstable and is therefore not checked at all. Small parts of it measure 1.7 to 2.4 cm like a
+  thumb, and those sat within 0.8 cm of the left or right edge in 90 % (typing) to 100 % (palm with a
+  clicking finger) of their frames.
+- force: typing with the palms where they fall reached 94 g at most; leaning on a palm, 700 g.
+- contacts blink: 70 times a contact was gone for one to five frames and came back under its index,
+  nearly all of them palms. None in the Dec 4 recording.
+- the firmware has a habit of its own: when a contact joins others it reports thresholds of 32767/0 for
+  exactly two frames (64 times here, 14 times on Dec 4 before anything was ever sent to it), a button
+  freeze of 16 ms. The Dec 4 entry's "150/95 throughout" overlooked those.
+- the pad keeps sending empty frames for 110 to 210 ms after the last contact left, then pauses.
+  (An analysis script of mine had the frames one report early for a part of the recording, which made
+  it look as if the stream stopped with a contact still down. The first report of a recording has no
+  heatmap; frames have to be paired with the reports after it.)
+
+Pointer under a palm. From the evdev side of the recording, per phase, the share of reports in which the
+number of open slots disagreed with BTN_TOUCH or the finger count announced in BTN_TOOL_*:
+thumb resting, finger pointing 30 %; palm resting 43 %; a little palm and a finger pointing 99.6 % (one
+slot open, BTN_TOUCH released, no finger announced); a lot of palm 98.6 % (the same, or three to five
+fingers announced for one slot); palm and clicking finger 96.5 %. libinput has no pressure axis on this
+device and goes by BTN_TOUCH and the announced count: no BTN_TOUCH leaves every touch hovering, three
+fingers are a swipe, two are a scroll or move at the two-finger scale (0.45).
+Cause, in the daemon's touch output (patches 0001 and 0005 added to it, the base had the count already):
+BTN_TOOL_* and the motion scale counted every contact including rejected ones, and a rejected contact
+that was the singletouch contact kept that role, because the check that preserves the state during the
+lift grace also matched a contact that is present and lifted.
+Fix, iptsd patch 0014: the touches that are reported are a set of their own, and BTN_TOUCH, BTN_TOOL_*,
+the singletouch position and the motion scale follow it, emitted once per frame. When the singletouch
+contact goes, the next takes over in the same frame. BTN_LEFT is not released with the touches anymore:
+it is the firmware's button, and it is down while a rejected thumb holds it.
+Check: a simulator (the daemon's real touch.hpp with a uinput stand-in that drops unchanged events, and
+the recording's own clock) reproduces the recorded evdev state per phase with the old code, and gives
+0.0 % disagreement in every phase with the new. On the Dec 4 recording old and new differ in 46 of 9,742
+reports, all where the first finger of a multi-finger gesture lifted first: BTN_TOUCH used to drop for
+all touches at once, now the remaining finger carries on.
+
+Click with a flat thumb. Cause: the click port took the validator's verdict for "palm", and "only a palm"
+means no click. A thumb that landed small clicked and was let go when it flattened past 2.0 cm; one that
+was flat before it pressed never clicked. Rule, from the numbers above: for the click a palm is longer
+than 2.5 cm, or longer than 1.7 cm with its centre within 1 cm of the left or right edge; it stays a palm
+until it leaves; everything else is a finger (`ClickPalmSize`, `ClickPalmEdge`, `ClickPalmEdgeSize`).
+A contact that blinks is kept for LiftGraceMs. iptsd patch 0015.
+Check, closed loop on the recording (reference model, a simulated firmware that clicks with the model's
+thresholds; recorded clicks at fixed 110/55 against clicks with the adaptive thresholds at 110 g):
+thumb tip 6/6; flat thumb 7/7, held 2.46 s/2.49 s; flat thumb holding while a finger drags 4/4, held
+11.99 s/11.99 s, as a two-finger drag; palm alone, resting 3/1 (16 ms) and leaning 3/0; palm with a
+clicking finger 6/6; typing 0/0, 79 % of its frames "palm only". The two clicks recorded while a flat
+thumb rested and a finger pointed do not happen (the pair needs 160 g), nor four of the five clicks
+recorded while a finger was moving the pointer next to a palm, which is the point of those rows.
+Open loop, C++ against the reference on both recordings at 110, 150 and 190 g: no difference in
+situation or message (25,384 frames per level), now including the palm and drag rows on real data.
+
+Also in 0015, from the review: the one-finger thresholds of a settings change go through the sender
+thread (sent directly they could be overtaken, and after ClickForce was switched off nothing corrected
+that); a changed configuration is told from name, time and size of every file (the newest time alone
+missed a change next to a file dated later; tested with a file dated 2031); the files are looked at
+before they are read at start; thresholds and HapticIntensity only go to touchpads; the sender thread is
+joined however run() ends and does not take SIGTERM/SIGINT.
+`sl7-touchpad`: the screen fits 80 columns and is cut to the terminal's width, an arrow key no longer
+quits, the save leaves a readable file at every moment, /etc/iptsd.conf is read too and names without
+regard to case, `a` switches adaptive on when no weight was set. The installer gives the settings file to
+wheel or sudo, whichever exists. `capture2.sh` creates its directory, lost a stray line, and restarts
+iptsd at the end; `metrics.py` assumes 125 frames per second; `capture-feel.py` keeps the finished phases
+of an interrupted recording.
+All checks repeated on a build from the fifteen patches: reference comparison, touch simulator, the two
+stand-in device tests (16 and 9 checks).
+
+Not fixed, from the review. Touchpad: speed measured from processing time, so a scheduling stall can make
+a lift look like a flick; a fast finger that blinks is not re-attached; the motion-scale offset can
+saturate at the pad edge after a two-finger gesture; LiftGraceMs = 50 delays every lift; coasting also
+applies to one-finger pointer flicks. Speakers: an interrupted driver-pack download counts as complete;
+a stored default sink can bypass the plugin; a failure between stopping and starting WirePlumber leaves
+it stopped; re-running the installer resets the tuning file and the volume; 18 of the 50 offline checks
+pass on empty output. Installer: on other distributions `cp -a` of the staged libcamera hands / and /usr
+to the sudo user; the Secure Boot message appears with the key enrolled (mokutil exits 1 under
+pipefail); patched libcamera and VTE builds are reused forever and can lose their version lock; kernel
+sources of x.y.0 kernels fall back to the previous series. Camera patch: the zoned AWB statistics on the
+GPU path all land in row 0; buffers of a previous session are flushed after a restart; two defects in
+the CPU fallback.
+On the pad after `sudo ./install.sh iptsd` and `sl7-touchpad adaptive on` (user, Dec 11): "Feels good."
+
+## 2026-12-11 evening: the rest of the review
+
+Request: "Fix everything else you found in the review in the order you think is best." Order taken: what
+can damage a system or mislead first (installer, packaging, kernel sources), the camera patch (its build
+runs long), the touchpad motion items, the speaker installer. Nothing here needed the pad or the camera
+to write; what could not be checked without them is listed at the end.
+
+Installer and packaging.
+- `install.sh libcamera` on other distributions copied the staged tree with `cp -a`, which puts owner
+  and mode of the stage's directories on the existing ones: /, /usr, /usr/lib ended up owned by the
+  user who ran sudo. Now `tar --no-same-owner --no-overwrite-dir`. It also checks that the loader
+  resolves libcamera.so.0.7 to the staged copy before it installs the tuning file, which the stock
+  library rejects; `source-build.sh` no longer guesses `lib` when pkg-config has no libcamera.pc.
+- Secure Boot: `mokutil --test-key` exits 1 when the key IS enrolled, and with pipefail the pipe into
+  grep made every re-run say that the key must be enrolled and ask for a reboot into a MOK screen that
+  never came. The output is captured and matched instead. Tested with a stand-in mokutil in its three
+  states. `status` no longer stops where mokutil is missing.
+- Patched libcamera and VTE packages were reused once they existed: this machine still ran the Fedora 44
+  build of libcamera on Fedora 45 (0.7.2-2.sl7.fc44, Fedora has 0.7.2-6). The fedora-rpm.sh scripts now
+  decide: up to date means a package of Fedora's current source release that is newer than a copy of the
+  patch in SOURCES with the same content (file times of the repository say nothing after a checkout).
+  They refuse to build when the patch line did not get into Fedora's spec, and add it after the last
+  Patch line as Patch9000. `install.sh` installs with `disable_excludes` and replaces the version locks
+  only after the installation, reinstalls a rebuilt package of the same version, and falls back to the
+  newest build when a rebuild fails. A first bug of mine in this: `ls | head` under pipefail ended the
+  script when there was no package yet.
+- Kernel sources: for an x.y.0 kernel whose tag check failed, the fallback walked into the previous
+  series (v7.3 to v7.2), and any curl failure counted as "no such tag". Now series and patch level are
+  split properly, only a 404 means missing, and the walk stays inside the series. Checked against
+  kernel.org: 7.3.8 gives v7.3.8, 7.3.0 gives v7.3, 7.9.0 stops with a message.
+- Smaller: GRUB without grubby or update-grub no longer ends `all`; `uninstall.sh` runs depmod for every
+  kernel it removed modules from; the DKMS fallback unit finds dkms through PATH (Debian has it in
+  /usr/sbin); `CLEAN` is gone from dkms.conf (ignored with a warning by dkms 3.1+, run between PRE_BUILD
+  and make by older ones, where it would delete the fetched sources); the Bluetooth sleep hook reloads
+  the driver only if it unloaded it; `iptsd/build.sh` applies the patches with commit signing off;
+  `deps` installs 7zip and alsa-utils for the speaker installer.
+
+Camera patch (`libcamera-0.7.2-sl7.patch`, regenerated from a tree of upstream 0.7.2 plus the patch).
+- The zoned AWB statistics set the zone row only in the line-by-line path. The GPU debayer, the default,
+  takes statistics for a whole frame (`processBayerFrame2`), where every sample went into row 0: the
+  shading-aware white balance weighted the whole frame with the gains of the top edge. The row is now
+  set there too.
+- The mappings for the per-frame cache flush are keyed by fd number and outlived a streaming session;
+  the next session's buffers get the same numbers. They are released in both debayers' `stop()`.
+- CPU debayer: for BGR output formats the Bayer order is flipped and the "blue" argument carries red, but
+  the shading rows were not swapped; and for packed 10/12 bit input the row index counted source bytes,
+  which reads past the row (1928 px wide, index up to 2409). Rows and black levels are swapped, and the
+  index is the pixel (`x - x / 5`, `x - x / 3`).
+Compiled without warnings in a plain meson build, then as RPMs: libcamera-0.7.2-6.sl7.fc45.
+
+Touchpad motion (iptsd patches 0016 and 0017, configuration).
+- Time. Frames were stamped when they were processed. The pad's reports carry a 16 bit counter: exactly
+  10,000 counts per second in both recordings, 78/80/82 between frames, in step with the recorder across
+  every pause. `core::FrameClock` uses it after it agreed with the host's clock over 32 ordinary
+  intervals, keeps the host's clock for a device whose counter does not, and lets the host bridge pauses
+  beyond the counter's 6.5 s. Unit test: stall of 35 ms and a burst of four frames is 32 ms of sensor
+  time; wrap; counter stuck at 0; counter in other units; no header.
+- Tracker. A lost contact is also looked for where it was heading (velocity over five frames). Unit
+  test: a finger at 350 and 600 mm/s that is gone for two or three frames keeps its index, which the old
+  tracker fails in every case; a resting finger as before. The Dec 4 recording comes out identical; in
+  the palm recording 772 frames have other indices (palm fragments that are re-attached).
+- Coasting only for the fingers of a gesture, while there are two. A first version put a held contact
+  back to where it was last seen when its partner lifted first, a jump backwards of 3.7 mm that the
+  simulator showed as more travel in the scroll-flick phase, not less; it now advances step by step and
+  stops where it is. Simulated on the Dec 4 recording: one-finger travel in the last 60 ms before a lift
+  5.0 mm to 0.5 mm in the "normal" phase; two-finger flicks coast as before while both are held.
+- The motion-scale offset is cut back at the pad edge. Direct test: after a 40 mm scroll, with the
+  reported position pinned at the top edge, 5 mm back down are reported as 5.0 mm.
+- `MotionScaleMaxSize = 1.68` (cm, libinput's palm size from the quirk): a longer touch is not a
+  gesture finger for the motion scales. Direct test: a resting 1.9 cm thumb and a finger moving 20 mm
+  reports 9.0 mm without it and 20.0 mm with it. In the palm recording the flat thumb was rejected
+  outright most of the time, so the recording shows no difference.
+- `LiftGraceMs` 50 to 30. Taps in the Dec 4 recording lasted 144 to 232 ms on the pad and 192 to 280 ms
+  for libinput, whose limit is 180 ms. 30 ms still bridges three missing frames, the longest blink
+  measured for a finger. Tap-to-click is off on this machine, so this was never felt here.
+- `91-iptsd-keep-fuzz.rules`: libinput's fuzz rule drops LIBINPUT_FUZZ_* on a second event, as its own
+  comment says; the rule takes them back from the device's database. `status` warns when the property
+  is missing while HysteresisMm is set.
+All earlier checks repeated on the build from seventeen patches' source: reference model on both
+recordings at three levels (no difference), stand-in device tests, touch state 0.0 % inconsistent in
+every phase of both recordings.
+
+Speaker installer and plugin.
+- The ceiling behind the DSP's high-pass. The plugin's ceiling (-0.5 dBFS, -4.5 with the DSP trim)
+  holds in front of the DSP's 100 Hz high-pass, and a high-pass lets the peaks of clipped bass grow
+  again. Modelled in the harness (the firmware's stock blob `highpass_100hz_0db_48khz` decodes to the
+  same Butterworth section as the model): with processing on, hostile signals reached -3.5 dBFS behind
+  the filter, 0.6 dB over the stock path's -4.1; in bypass (`Enable 0`) a full-scale 100 Hz square
+  reached +2.7 dBFS, which is full scale at the amplifier. The claim "never more than the stock path"
+  was wrong for those. `hp_guard` in the plugin runs a copy of the filter on its own output and moves a
+  sample just far enough that the copy stays under the ceiling. New check 5: 96 hostile signals, at
+  most -4.50 dBFS behind the filter. The other 50 checks pass unchanged, so ordinary signals are not
+  touched.
+- `audio/install.sh`: everything between stopping and starting WirePlumber is guarded by an EXIT trap,
+  and the filter is written after the raw sink's volume is lowered, not before; running it again keeps
+  the controls that were changed in the tuning file and the volume (it reset the volume to 35 % whenever
+  it was above 60 %, and this machine's is 76 %); a stored default sink that names the raw sink is
+  rewritten, and the default is set to the new sink if it still points there; only this card's Speaker
+  route is edited; paused streams do not block; `set` refuses unknown controls and reports failure;
+  tools are checked first; assignments that could end the script before its own message have fallbacks.
+- `fetch-tuning.py`: downloads into a `.part` file and renames it, so an interrupted download is
+  continued instead of taken for the pack; a cached pack that 7z cannot read is removed with a message;
+  7z is looked for before the download; packs on the page are ordered by the numbers in the file name.
+- `check.py` fails a response check when the harness exits non-zero or prints too few lines.
+- README and comments: the bass was measured clean at -6 dBFS, 1.5 dB under the maximum, not at it.
+All of it tested on copies and with stand-ins (state files, a stand-in curl and systemctl); the
+installed speaker setup was not touched and nothing was played.
+
+Not done: the feedback report is still matched like upstream matches its mode report (exact usage or a
+range that covers it); with the touchpad check in front of it nothing else can be reached.
+Not checked, needs the hardware: the camera after the four fixes (colour, restart); the motion changes
+by feel (scroll ends, flicks, a resting thumb); the udev rule after a real `udevadm trigger`; the
+installer steps as root on this machine; the speaker installer's real run; anything on Debian or Arch.
+On the machine (Dec 11, afternoon): the user ran `install.sh iptsd`, `libcamera`, `kernel` and
+`audio/install.sh` and reports "Everything has been run and seems to be working." Seen afterwards: every
+installed file equals the repository's, libcamera 0.7.2-6.sl7.fc45 installed and version-locked with its
+two subpackages, the speaker plugin rebuilt with 51 checks passed and the volume still at 76 %, the
+touchpad node carries its four LIBINPUT_FUZZ properties, and the daemon's log has the firmware reporting
+110/55 g and no warning but the usual one about the stylus.

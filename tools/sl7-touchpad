@@ -19,12 +19,16 @@ finger that is moving fast, or several moving fingers, do not click at all.
 
 How it works: docs/engineering-log.md, 2026-12-11. For experiments on the raw device: tools/haptic.py.
 """
+import grp
 import os
 import re
+import select
+import shutil
 import subprocess
 import sys
 
 CONFIG_DIR = os.environ.get("SL7_TOUCHPAD_CONFIG_DIR", "/etc/iptsd.d")     # another directory: for tests
+MAIN_CONFIG = os.path.join(os.path.dirname(CONFIG_DIR.rstrip("/")), "iptsd.conf")
 SETTINGS = os.path.join(CONFIG_DIR, "99-zz-touchpad-settings.conf")
 KEYS = ("ClickForce", "ClickAdaptive", "HapticIntensity")
 CLICK = {"light": 110, "medium": 150, "firm": 190}
@@ -34,8 +38,10 @@ PAD_HAPTIC = 50                       # what the firmware uses when nobody sets 
 
 
 def touchpad_keys(path):
-    """The [Touchpad] keys of one configuration file that this tool is about."""
+    """The [Touchpad] keys of one configuration file that this tool is about, read the way iptsd reads them:
+    names without regard to case, a comment after a value only behind " ;"."""
     found, section = {}, None
+    names = {key.lower(): key for key in KEYS}
     try:
         lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
     except OSError:
@@ -43,17 +49,18 @@ def touchpad_keys(path):
     for line in lines:
         line = line.strip()
         if line.startswith("["):
-            section = line.strip("[]").strip()
-        elif section == "Touchpad" and not line.startswith(("#", ";")):
-            m = re.match(r"(\w+)\s*=\s*([^;#]*)", line)
-            if m and m.group(1) in KEYS:
-                found[m.group(1)] = m.group(2).strip()
+            section = line.strip("[]").strip().lower()
+        elif section == "touchpad" and not line.startswith(("#", ";")):
+            m = re.match(r"(\w+)\s*[=:]\s*(.*)", line)
+            if m and m.group(1).lower() in names:
+                found[names[m.group(1).lower()]] = re.split(r"\s;", m.group(2), maxsplit=1)[0].strip()
     return found
 
 
 def load():
-    """(what holds now, what this tool has set): iptsd reads the directory in the order of the file names."""
-    merged = {}
+    """(what holds now, what this tool has set): iptsd reads /etc/iptsd.conf, then the directory in the order
+    of the file names."""
+    merged = touchpad_keys(MAIN_CONFIG)
     try:
         names = sorted(os.listdir(CONFIG_DIR))
     except OSError:
@@ -106,10 +113,17 @@ def save(own):
     except FileNotFoundError:
         sys.exit(f"{SETTINGS} does not exist yet. Run once:  sudo ~/SL_Intel_Linux/install.sh iptsd")
     except PermissionError:
-        sys.exit(f"{SETTINGS} is not writable for you (it is for the wheel group).\n"
+        try:
+            group = grp.getgrgid(os.stat(SETTINGS).st_gid).gr_name
+        except (OSError, KeyError):
+            group = "administrators'"
+        sys.exit(f"{SETTINGS} is not writable for you (it is for the {group} group).\n"
                  f"Run this command with sudo, or once:  sudo ~/SL_Intel_Linux/install.sh iptsd")
     try:
-        os.pwrite(fd, data, 0)
+        # One write that leaves a file iptsd can read whenever it looks: the new text, and blank lines over
+        # what is left of the old one. Then the blank lines are cut off.
+        old = os.fstat(fd).st_size
+        os.pwrite(fd, data + b"\n" * max(0, old - len(data)), 0)
         os.ftruncate(fd, len(data))
     finally:
         os.close(fd)
@@ -176,18 +190,20 @@ def interactive():
         merged, _ = load()
         click, tick, adaptive = describe(merged)
         out = [
-            f"  click weight   {click:<40}",
-            "                 1 light   2 medium   3 firm     - lighter   + firmer  (5 g)",
-            f"  feedback       {tick:<40}",
-            "                 o off   l low   n normal   h high   m max     < weaker   > stronger",
-            f"  adaptive       {adaptive:<40}",
-            "                 a  more force with more fingers, easy hold while dragging: on / off",
+            f"  click weight   {click}",
+            "                 1 light  2 medium  3 firm    - lighter  + firmer (5 g)",
+            f"  feedback       {tick}",
+            "                 o off  l low  n normal  h high  m max    < weaker  > stronger",
+            f"  adaptive       {adaptive}",
+            "                 a on/off: firmer with more fingers, easy hold while dragging",
             "",
             "  r reset to defaults     q quit",
         ]
+        # a line that wraps would throw the redraw off: cut to the width of the terminal
+        width = max(20, shutil.get_terminal_size((80, 24)).columns - 1)
         if rows:
             sys.stdout.write(f"\x1b[{rows}A")
-        sys.stdout.write("".join(f"\r\x1b[K{line}\n" for line in out))
+        sys.stdout.write("".join(f"\r\x1b[K{line[:width]}\n" for line in out))
         sys.stdout.flush()
         rows = len(out)
 
@@ -197,7 +213,10 @@ def interactive():
         tty.setcbreak(fd)
         while True:
             draw()
-            key = sys.stdin.read(1)
+            key = os.read(fd, 1).decode(errors="ignore")
+            if key == "\x1b" and select.select([fd], [], [], 0.05)[0]:
+                os.read(fd, 16)                         # an arrow or function key: not Escape, and not a setting
+                continue
             merged, own = load()
             force, adaptive, haptic = state(merged)
             force = force if force > 0 else 150
@@ -217,8 +236,9 @@ def interactive():
             elif key in ">.":
                 set_haptic(own, haptic + 5)
             elif key.lower() == "a":
-                if "ClickForce" not in merged:
+                if "ClickForce" not in merged:          # shown as off until there is a weight: switch it on
                     set_click(own, 150)
+                    adaptive = False
                 own["ClickAdaptive"] = "false" if adaptive else "true"
             elif key.lower() == "r":
                 own = {}

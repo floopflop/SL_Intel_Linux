@@ -28,8 +28,12 @@ ensure_mok_key() { [ -f "$MOK_PUB" ] || dkms generate_mok >/dev/null 2>&1 || tru
 ensure_mok_enrolled() {
   command -v mokutil >/dev/null || { echo "WARNING: mokutil missing; cannot check the Secure Boot key"; return 0; }
   [ -f "$MOK_PUB" ] || { echo "WARNING: no DKMS signing key at $MOK_PUB; the modules are unsigned"; return 0; }
-  if mokutil --test-key "$MOK_PUB" 2>/dev/null | grep -q 'already enrolled'; then echo "DKMS signing key: enrolled in MOK"; return 0; fi
-  if mokutil --list-new 2>/dev/null | grep -q 'DKMS module signing key'; then
+  # Go by what mokutil says, not by its exit status: --test-key exits 1 when the key IS enrolled, and
+  # with pipefail a pipe into grep then counted as "not enrolled" on every machine where it was.
+  local mok_test mok_new
+  mok_test=$(mokutil --test-key "$MOK_PUB" 2>&1 || true); mok_new=$(mokutil --list-new 2>/dev/null || true)
+  case $mok_test in *"already enrolled"*) echo "DKMS signing key: enrolled in MOK"; return 0;; esac
+  if grep -q 'DKMS module signing key' <<<"$mok_new"; then
     echo "DKMS signing key: enrolment pending; reboot, press a key at the blue MOK manager screen, then Enroll MOK, Continue, Yes, password"; MOK_PENDING=1; return 0; fi
   if secure_boot_on; then
     echo "== Secure Boot is on: the DKMS signing key must be enrolled or the modules will not load =="
@@ -115,7 +119,7 @@ cmd_deps() {
     dnf install -y --skip-unavailable dkms "kernel-devel-$K" "kernel-devel-matched-$K" gcc make curl python3 git \
       meson ninja-build gcc-c++ cmake eigen3-devel cli11-devel guidelines-support-library-devel \
       rpm-build rpmdevtools dnf5-plugins libcamera libcamera-tools pipewire-plugin-libcamera pipewire-v4l2 \
-      mokutil keyutils openssl
+      mokutil keyutils openssl 7zip alsa-utils
     complete_fedora_kernels
     # The libcamera version lock that cmd_libcamera adds hides every other libcamera package from dnf,
     # the source package included, so without disable_excludes this builddep fails with "No package
@@ -206,8 +210,18 @@ cmd_configs() {
   elif command -v grubby >/dev/null; then grubby --update-kernel=ALL --args="acpi_mask_gpe=0xAB"; echo "added via grubby (active after reboot)"
   elif [ -f /etc/default/grub ]; then
     grep -q 'acpi_mask_gpe=0xAB' /etc/default/grub || sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 acpi_mask_gpe=0xAB"/' /etc/default/grub
-    if command -v update-grub >/dev/null; then update-grub; else grub2-mkconfig -o /boot/grub2/grub.cfg; fi
-    echo "added to /etc/default/grub (active after reboot)"
+    if ! grep -q 'acpi_mask_gpe=0xAB' /etc/default/grub; then
+      echo "WARNING: /etc/default/grub has no GRUB_CMDLINE_LINUX_DEFAULT=\"...\" line to extend; add acpi_mask_gpe=0xAB to the kernel command line by hand"
+    else
+      # nothing here may stop the script: the kernel modules and the touchpad come after this step
+      local gcfg= gtool=
+      for gcfg in /boot/grub2/grub.cfg /boot/grub/grub.cfg; do [ -f "$gcfg" ] && break; gcfg=; done
+      for gtool in grub2-mkconfig grub-mkconfig; do command -v $gtool >/dev/null && break; gtool=; done
+      if command -v update-grub >/dev/null; then update-grub || echo "WARNING: update-grub failed"
+      elif [ -n "$gcfg" ] && [ -n "$gtool" ]; then $gtool -o "$gcfg" || echo "WARNING: $gtool failed"
+      else echo "WARNING: added to /etc/default/grub, but no grub.cfg or grub-mkconfig was found: regenerate your boot loader's configuration"; fi
+      echo "added to /etc/default/grub (active after reboot)"
+    fi
   else echo "add acpi_mask_gpe=0xAB to the kernel command line with your boot loader's tool"; fi
   echo mask > /sys/firmware/acpi/interrupts/gpeAB 2>/dev/null || true
   [ -n "${SKIP_REGEN:-}" ] || regen_initramfs
@@ -251,8 +265,10 @@ cmd_iptsd() {
   install -m 755 "$D/tools/sl7-touchpad" /usr/local/bin/sl7-touchpad
   local sf=/etc/iptsd.d/99-zz-touchpad-settings.conf
   [ -e "$sf" ] || : > "$sf"
-  chown root:"$(getent group wheel >/dev/null && echo wheel || echo root)" "$sf"; chmod 664 "$sf"
+  local ag=root; for g in sudo wheel; do if getent group $g >/dev/null; then ag=$g; fi; done   # wheel: Fedora, Arch; sudo: Debian, Ubuntu
+  chown root:$ag "$sf"; chmod 664 "$sf"
   install -D -m 644 "$D/configs/etc/libinput/local-overrides.quirks" /etc/libinput/local-overrides.quirks
+  install -D -m 644 "$D/configs/etc/udev/rules.d/91-iptsd-keep-fuzz.rules" /etc/udev/rules.d/91-iptsd-keep-fuzz.rules
   install -D -m 644 "$D/configs/etc/systemd/system/iptsd-resume.service" /etc/systemd/system/iptsd-resume.service
   for b in iptsd iptsd-check-device; do
     deps=$(iptsd_dynamic_deps /usr/local/bin/$b)
@@ -274,25 +290,72 @@ cmd_iptsd() {
   else echo "WARNING: no iptsd@ unit is running, the touchpad stays in the firmware's mouse mode. Check the udev helper on the touchpad's node (exit 0 expected): /usr/local/bin/iptsd-check-device /dev/hidrawN; echo \$?  then  udevadm info /dev/hidrawN | grep -E 'TAGS|SYSTEMD_WANTS'  and  journalctl -b -u 'iptsd@*'  (udevadm test does not run PROGRAM= and cannot show this)"; fi
 }
 
+# Installs the packages of one patched rebuild (libcamera, vte): $1 = directory of the RPMs, $2 = version-release
+# of the build, $3 = the names to version-lock, the rest = every package name of the build. Installed
+# packages only. The version locks stay in place until the new packages are in (disable_excludes gets
+# past them): were they removed first, a failed installation would leave the patched build unlocked and
+# the next update would replace it. A package that is installed in this very version and was rebuilt
+# since (a changed patch) is reinstalled.
+install_sl7_rpms() {
+  local R=$1 vr=$2 locks=$3 p f inst=() reinst=(); shift 3
+  for p in "$@"; do
+    rpm -q "$p" >/dev/null 2>&1 || continue
+    f=$R/$p-$vr.x86_64.rpm; [ -f "$f" ] || continue
+    if [ "$(rpm -q --qf '%{VERSION}-%{RELEASE}' "$p")" != "$vr" ]; then inst+=("$f")
+    elif [ "$(stat -c %Y "$f")" -gt "$(rpm -q --qf '%{INSTALLTIME}' "$p")" ]; then reinst+=("$f"); fi
+  done
+  if [ ${#inst[@]} -gt 0 ]; then dnf install -y --setopt=disable_excludes='*' "${inst[@]}"; fi
+  if [ ${#reinst[@]} -gt 0 ]; then dnf reinstall -y --setopt=disable_excludes='*' "${reinst[@]}"; fi
+  [ ${#inst[@]} -gt 0 ] || [ ${#reinst[@]} -gt 0 ] || echo "already installed"
+  for p in "$@"; do dnf versionlock delete "$p" >/dev/null 2>&1 || true; done
+  # shellcheck disable=SC2086
+  dnf versionlock add $locks >/dev/null 2>&1 || echo "(no dnf versionlock: an update would replace this build)"
+}
+
 cmd_libcamera() {
   need_root libcamera
   local H; H=$(user_home)
   if [ $DISTRO = fedora ]; then
     rpm -q libcamera >/dev/null 2>&1 || { echo "libcamera is not installed; install it first (dnf install libcamera libcamera-tools)"; exit 1; }
     [ "$(rpm -q --qf '%{VERSION}' libcamera)" = 0.7.2 ] || { echo "installed libcamera is $(rpm -q --qf '%{VERSION}' libcamera); the patch is for 0.7.2 only"; exit 1; }
-    local R=$H/rpmbuild/RPMS/x86_64
-    ls "$R"/libcamera-0.7.2-*.sl7*.x86_64.rpm >/dev/null 2>&1 || as_user env RPMBUILD_DIR="$H/rpmbuild" "$D/libcamera/fedora-rpm.sh"
-    local rel; rel=$(ls "$R"/libcamera-0.7.2-*.sl7*.x86_64.rpm | sed 's/.*libcamera-0.7.2-//; s/\.x86_64\.rpm//' | sort -V | tail -1)
-    local pkgs=(); for p in libcamera libcamera-ipa libcamera-tools libcamera-devel libcamera-gstreamer libcamera-qcam libcamera-v4l2 python3-libcamera; do
-      rpm -q "$p" >/dev/null 2>&1 && [ -f "$R/$p-0.7.2-$rel.x86_64.rpm" ] && pkgs+=("$R/$p-0.7.2-$rel.x86_64.rpm"); done
-    for n in libcamera libcamera-ipa libcamera-tools libcamera-devel libcamera-gstreamer libcamera-qcam libcamera-v4l2 python3-libcamera; do dnf versionlock delete "$n" >/dev/null 2>&1 || true; done
-    echo "== installing libcamera 0.7.2-$rel =="; dnf install -y "${pkgs[@]}"
-    dnf versionlock add libcamera libcamera-ipa libcamera-tools >/dev/null 2>&1 || echo "(no dnf versionlock: a libcamera update would replace this build)"
+    local R=$H/rpmbuild/RPMS/x86_64 rel=
+    # fedora-rpm.sh builds unless a package of Fedora's current source release, made with the current
+    # patch, is there already. A package that merely exists is not enough: one built on the previous
+    # Fedora release, or before a git pull changed the patch, used to be installed forever.
+    if as_user env RPMBUILD_DIR="$H/rpmbuild" "$D/libcamera/fedora-rpm.sh"; then
+      rel=$(sed 's/^libcamera-0.7.2-//; s/\.x86_64\.rpm$//' "$H/rpmbuild/libcamera-sl7.built" 2>/dev/null) || rel=
+    else
+      echo "WARNING: the patched libcamera could not be rebuilt (see above); using the newest build that is there"
+    fi
+    [ -n "$rel" ] && [ -f "$R/libcamera-0.7.2-$rel.x86_64.rpm" ] \
+      || rel=$(ls "$R"/libcamera-0.7.2-*.sl7*.x86_64.rpm 2>/dev/null | sed 's/.*libcamera-0.7.2-//; s/\.x86_64\.rpm//' | sort -V | tail -1)
+    [ -n "$rel" ] || { echo "no patched libcamera package in $R"; exit 1; }
+    echo "== installing libcamera 0.7.2-$rel =="
+    install_sl7_rpms "$R" "0.7.2-$rel" "libcamera libcamera-ipa libcamera-tools" \
+      libcamera libcamera-ipa libcamera-tools libcamera-devel libcamera-gstreamer libcamera-qcam libcamera-v4l2 python3-libcamera
     install -D -m 644 "$D/libcamera/tuning/ov02c10.yaml" /usr/share/libcamera/ipa/simple/ov02c10.yaml
   else
-    [ -d "$D/libcamera/stage" ] || as_user "$D/libcamera/source-build.sh"
+    if [ ! -d "$D/libcamera/stage" ] || [ -n "$(find "$D/libcamera/libcamera-0.7.2-sl7.patch" "$D/libcamera/source-build.sh" -newer "$D/libcamera/stage" -print -quit)" ]; then
+      as_user "$D/libcamera/source-build.sh"   # no stage yet, or the patch or the script changed since
+    fi
     echo "== copying the staged libcamera over the system one =="
-    cp -a "$D/libcamera/stage/." /; ldconfig
+    # Not cp -a: the stage belongs to the user who built it, and cp -a puts owner and mode of its
+    # directories on the ones that exist already: /, /usr, /usr/lib ... would end up owned by that user.
+    tar -C "$D/libcamera/stage" -cf - . | tar -C / -xf - --no-same-owner --no-overwrite-dir
+    ldconfig
+    # The tuning file names algorithms that only the patched library has. If programs load another copy
+    # (a multiarch directory that comes first in the loader's search order), that copy rejects the file
+    # and the camera stops working: check before installing it.
+    local staged active
+    staged=$(cd "$D/libcamera/stage" && find . -name 'libcamera.so.0.7' | head -1); staged=/${staged#./}
+    active=$(ldconfig -p | awk '$1 == "libcamera.so.0.7" { print $NF; exit }')
+    if [ -n "$active" ] && [ "$(readlink -f "$active")" != "$(readlink -f "$staged")" ]; then
+      echo "ERROR: the patched library is $staged, but programs load $active."
+      echo "The tuning file was NOT installed: the library in use would reject it and the camera would stop working."
+      echo "Rebuild into the directory of the library in use and run this again:"
+      echo "  LIBDIR=$(dirname "$active") $D/libcamera/source-build.sh && sudo $0 libcamera"
+      exit 1
+    fi
     local ipadir; ipadir=$(dirname "$(find /usr/share/libcamera/ipa /usr/local/share/libcamera/ipa -name uncalibrated.yaml 2>/dev/null | head -1)")
     install -D -m 644 "$D/libcamera/tuning/ov02c10.yaml" "${ipadir:-/usr/share/libcamera/ipa/simple}/ov02c10.yaml"
     echo "pin/hold your libcamera packages so an update does not overwrite this build"
@@ -308,19 +371,23 @@ cmd_vte() {
   need_root vte
   [ $DISTRO = fedora ] || { echo "the VTE rebuild is implemented for Fedora (vte/fedora-rpm.sh); elsewhere apply vte/vte-touchpad-scroll-units.patch to your vte package"; exit 1; }
   rpm -q vte291-gtk4 >/dev/null 2>&1 || { echo "vte291-gtk4 is not installed (no GTK4 VTE terminal here); nothing to do"; exit 0; }
-  local H R rel p pkgs=(); H=$(user_home); R=$H/rpmbuild/RPMS/x86_64
-  # vte291-gtk4-[0-9]*: the version follows, which keeps vte291-gtk4-devel-debuginfo-* out of the match
-  if ! ls "$R"/vte291-gtk4-[0-9]*.sl7*.x86_64.rpm >/dev/null 2>&1; then
+  local H R rel= rc; H=$(user_home); R=$H/rpmbuild/RPMS/x86_64
+  # vte/fedora-rpm.sh --check says whether a build is needed (exit 10): there is none of Fedora's
+  # current source release yet, or the patch changed since. The build dependencies are only installed then.
+  rc=0; as_user env RPMBUILD_DIR="$H/rpmbuild" "$D/vte/fedora-rpm.sh" --check || rc=$?
+  if [ $rc = 10 ]; then
     echo "== vte291 build dependencies =="   # disable_excludes: the version lock this step adds would hide the vte291 source package next time
     dnf builddep -y --setopt=disable_excludes='*' --enablerepo=fedora-source,updates-source vte291
-    echo "== rebuilding vte291 with the patch (several minutes) =="; as_user env RPMBUILD_DIR="$H/rpmbuild" "$D/vte/fedora-rpm.sh"
-  fi
-  rel=$(ls "$R"/vte291-gtk4-[0-9]*.sl7*.x86_64.rpm | sed -E 's/.*vte291-gtk4-//; s/\.x86_64\.rpm//' | sort -V | tail -1)   # e.g. 0.84.1-1.sl7.fc45
-  for p in vte291 vte291-gtk4 vte-profile vte291-devel vte291-gtk4-devel; do
-    rpm -q "$p" >/dev/null 2>&1 && [ -f "$R/$p-$rel.x86_64.rpm" ] && pkgs+=("$R/$p-$rel.x86_64.rpm"); done
-  for p in vte291 vte291-gtk4 vte-profile vte291-devel vte291-gtk4-devel; do dnf versionlock delete "$p" >/dev/null 2>&1 || true; done
-  echo "== installing vte291 $rel =="; dnf install -y "${pkgs[@]}"
-  dnf versionlock add vte291 vte291-gtk4 vte-profile >/dev/null 2>&1 || echo "(no dnf versionlock: a vte update would replace this build)"
+    echo "== rebuilding vte291 with the patch (several minutes) =="
+    as_user env RPMBUILD_DIR="$H/rpmbuild" "$D/vte/fedora-rpm.sh" || echo "WARNING: the patched vte could not be rebuilt (see above); using the newest build that is there"
+  elif [ $rc != 0 ]; then echo "WARNING: could not check for a newer vte source package; using the newest build that is there"; fi
+  # vte291-gtk4-[0-9]*: the version follows, which keeps vte291-gtk4-devel-debuginfo-* out of the match
+  rel=$(sed 's/^vte291-gtk4-//; s/\.x86_64\.rpm$//' "$H/rpmbuild/vte-sl7.built" 2>/dev/null) || rel=   # e.g. 0.84.1-1.sl7.fc45
+  [ -n "$rel" ] && [ -f "$R/vte291-gtk4-$rel.x86_64.rpm" ] \
+    || rel=$(ls "$R"/vte291-gtk4-[0-9]*.sl7*.x86_64.rpm 2>/dev/null | sed -E 's/.*vte291-gtk4-//; s/\.x86_64\.rpm//' | sort -V | tail -1)
+  [ -n "$rel" ] || { echo "no patched vte package in $R"; exit 1; }
+  echo "== installing vte291 $rel =="
+  install_sl7_rpms "$R" "$rel" "vte291 vte291-gtk4 vte-profile" vte291 vte291-gtk4 vte-profile vte291-devel vte291-gtk4-devel
   echo "installed: $(rpm -q vte291-gtk4). Terminals load the new library when restarted: close every Ptyxis (or Console) window"
   echo "and open it again; a Claude Code session running in it can be resumed afterwards with: claude --continue"
 }
@@ -366,7 +433,7 @@ cmd_status() {
   [ $DISTRO = fedora ] && for nvr in $(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null); do
     rpm -q "kernel-modules-$nvr" >/dev/null 2>&1 || echo "  kernel $nvr: kernel-modules MISSING, most drivers absent (run: sudo ./install.sh deps)"; done
   grep -q 'acpi_mask_gpe=0xAB' /proc/cmdline && echo "  cmdline: acpi_mask_gpe=0xAB active" || echo "  cmdline: acpi_mask_gpe=0xAB MISSING"
-  local sb; sb=$(mokutil --sb-state 2>/dev/null | head -1); printf '  secure boot: %s' "${sb:-unknown}"
+  local sb; sb=$(mokutil --sb-state 2>/dev/null | head -1) || sb=; printf '  secure boot: %s' "${sb:-unknown}"
   if [ "$(id -u)" = 0 ] && command -v keyctl >/dev/null; then   # the kernel loads MOK keys only while Secure Boot is on
     local r found=; for r in .machine .platform; do keyctl list "%:$r" 2>/dev/null | grep -q 'DKMS module signing key' && found="$found $r"; done
     case "$sb" in *enabled*) echo ", DKMS key in kernel keyring:${found:- NONE (modules will be rejected)}";; *) echo ", DKMS key enrolled in MOK: $(mokutil --list-enrolled 2>/dev/null | grep -q 'DKMS module signing key' && echo yes || echo no)";; esac
@@ -380,6 +447,10 @@ cmd_status() {
   else
     iu=$(systemctl list-units --plain --no-legend 'iptsd@*.service' 2>/dev/null | awk '{print $1, $4}' | head -1)
     if [ -n "$iu" ]; then echo "  iptsd: $ib, $iu, virtual touchpad $(grep -q 'IPTSD Virtual Touchpad' /proc/bus/input/devices && echo present || echo MISSING)"
+      # libinput's hysteresis margin comes from a udev property that a "change" event used to drop (91-iptsd-keep-fuzz.rules)
+      local tpn; tpn=$(grep -l 'IPTSD Virtual Touchpad' /sys/class/input/event*/device/name 2>/dev/null | head -1 | sed 's#.*/\(event[0-9]*\)/.*#\1#') || tpn=
+      if [ -n "$tpn" ] && grep -qE '^HysteresisMm *= *0*\.?[0-9]*[1-9]' /etc/iptsd.d/*.conf 2>/dev/null && ! udevadm info "/dev/input/$tpn" 2>/dev/null | grep -q 'LIBINPUT_FUZZ_35='; then
+        echo "  touchpad hysteresis: LOST (a udev change event dropped it; the pointer may jitter under a resting finger). Restart iptsd: sudo systemctl restart 'iptsd@*'"; fi
       if ! grep -q ClickForce "$ib" 2>/dev/null; then echo "  touchpad click: this iptsd cannot set it (older build; run: sudo ./install.sh iptsd)"
       elif command -v sl7-touchpad >/dev/null; then echo "  touchpad click: $(sl7-touchpad show --line 2>/dev/null) (change with: sl7-touchpad)"; fi
     else echo "  iptsd: $ib, NOT RUNNING (touchpad in firmware mouse mode; run: sudo ./install.sh iptsd, then: journalctl -b -u 'iptsd@*')"; fi

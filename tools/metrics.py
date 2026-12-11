@@ -2,7 +2,7 @@
 """Summarize an iptsd-replay JSON stream: finger-count flicker, dropouts, phantoms, invalid contacts."""
 import json, sys, collections
 rows=[json.loads(l) for l in open(sys.argv[1]) if l.startswith('{"f"')]
-FPS=float(sys.argv[2]) if len(sys.argv)>2 else 68.0
+FPS=float(sys.argv[2]) if len(sys.argv)>2 else 125.0   # the Surface Laptop 7 pad: one frame every 8.0 ms
 frames=[{c["i"]:c for c in r["c"] if c["i"]>=0} for r in rows]
 counts=[len(f) for f in frames]
 changes=sum(1 for a,b in zip(counts,counts[1:]) if a!=b)

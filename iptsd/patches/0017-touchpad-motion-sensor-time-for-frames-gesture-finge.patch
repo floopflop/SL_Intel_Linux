@@ -1,0 +1,501 @@
+From 6a7cb4fbf849d0b3f700dcaefd3134a511c4bd04 Mon Sep 17 00:00:00 2001
+From: floopflop <floop@tuta.com>
+Date: Fri, 11 Dec 2026 12:55:48 -0500
+Subject: [PATCH 17/17] touchpad motion: sensor time for frames, gesture
+ fingers, the edge, coasting
+
+Frames are timed by the device. The time of a frame was the moment at
+which it was processed. A daemon that is held up for a few frames gets
+them in a burst, a fraction of a millisecond apart, and the speeds that
+the motion conditioning measures across the burst are off by orders of
+magnitude: a finger that was stopping passed for a flick and was carried
+on after the lift. Every report starts with a 16 bit counter of the
+device (100 microseconds on the Surface Laptop 7 pad, 80 +- 2 counts per
+frame, in step with the host across pauses). core::FrameClock takes the
+time from it once it has agreed with the host's clock over 32 ordinary
+intervals, and stays with the host's clock for a device whose counter
+does not; the host's clock also bridges pauses longer than the counter's
+6.5 seconds. Application::frame_time_ms() returns that time, and the
+daemon passes it on to the touch device, which used its own clock.
+
+Which touches count for the motion scale. [Touchpad] MotionScaleMaxSize
+(cm, off by default): a longer touch is not one of the fingers that
+MultiFingerMotionScale and TwoFingerMotionScale count. libinput keeps a
+touch above its palm size out of gestures, so a finger next to a resting
+thumb moves the pointer; it moved it at the two-finger scale.
+
+The offset at the edge. The scaled motion of a gesture is kept as an
+offset so that the position stays continuous. When the reported position
+reached the edge of the pad the offset kept its value, and the finger had
+to make up the excess before the position moved again, in either
+direction: after a scroll, a finger that stayed down found a strip of the
+pad dead. The offset is now cut back to what was reported.
+
+Coasting. A contact that is held by the lift grace continued along its
+last velocity if it was a flick. That is there for the kinetic scrolling
+of the desktop; one finger that is lifted while it moves carried the
+pointer on (5 mm of finger travel at 90 mm/s). Now only the fingers of a
+gesture coast, while there are two of them, step by step so that a finger
+whose partner is lifted first stops where it is.
+
+Motion scales that are not used (0, or above 1) are named in a warning.
+
+iptsd-replay does what the daemon does with a contact that is not
+reported: no conditioned position, and the filter is forgotten. It
+conditions touchpads only.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ etc/iptsd.conf                   |   8 ++
+ src/apps/daemon/daemon.hpp       |   2 +-
+ src/apps/daemon/touch.hpp        |  89 +++++++++++++++++++---
+ src/apps/replay/main.cpp         |   6 +-
+ src/core/generic/application.hpp |  20 ++++-
+ src/core/generic/config.hpp      |   1 +
+ src/core/generic/frame-clock.hpp | 123 +++++++++++++++++++++++++++++++
+ src/core/linux/config-loader.hpp |   1 +
+ 8 files changed, 236 insertions(+), 14 deletions(-)
+ create mode 100644 src/core/generic/frame-clock.hpp
+
+diff --git a/etc/iptsd.conf b/etc/iptsd.conf
+index 516c593..58eb34d 100644
+--- a/etc/iptsd.conf
++++ b/etc/iptsd.conf
+@@ -82,6 +82,14 @@
+ # ClickPalmEdge = 1.0
+ # ClickPalmEdgeSize = 1.7
+ 
++##
++## Touchpads: a touch that is longer than this (centimeters) is not counted as a finger for
++## MultiFingerMotionScale and TwoFingerMotionScale. Set it to the palm size that libinput uses for
++## the device: libinput keeps such a touch out of gestures, so a finger next to a resting thumb
++## moves the pointer, and should move it at full speed. 0 counts every touch.
++##
++# MotionScaleMaxSize = 0
++
+ ##
+ ## Haptic touchpads: the strength of the feedback that the device plays for a click, from
+ ## 0 (none) to the device's maximum (usually 100). Left at -1 the firmware keeps its own.
+diff --git a/src/apps/daemon/daemon.hpp b/src/apps/daemon/daemon.hpp
+index 6b8208e..eae21fd 100644
+--- a/src/apps/daemon/daemon.hpp
++++ b/src/apps/daemon/daemon.hpp
+@@ -65,7 +65,7 @@ public:
+ 				m_touch->enable();
+ 		}
+ 
+-		m_touch->update(contacts);
++		m_touch->update(contacts, this->frame_time_ms());
+ 	}
+ 
+ 	void on_button(const ipts::samples::Button &button) override
+diff --git a/src/apps/daemon/touch.hpp b/src/apps/daemon/touch.hpp
+index f950a2d..2b8821d 100644
+--- a/src/apps/daemon/touch.hpp
++++ b/src/apps/daemon/touch.hpp
+@@ -16,6 +16,7 @@
+ #include <gsl/gsl>
+ 
+ #include <linux/input-event-codes.h>
++#include <spdlog/spdlog.h>
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -71,6 +72,13 @@ private:
+ 	// finger count in BTN_TOOL_*, the singletouch position and the motion scale.
+ 	std::set<usize> m_active {};
+ 
++	// The touches that count as fingers of a gesture for the motion scale: those of m_active
++	// that are not longer than m_motion_scale_max_size. libinput keeps a touch above its palm
++	// size out of every gesture, so one finger next to a resting thumb moves the pointer, and
++	// has to move it at full speed.
++	std::set<usize> m_gesture {};
++	f64 m_motion_scale_max_size = 0;
++
+ 	// The index of the contact that is emitted through the singletouch API.
+ 	usize m_single_index = 0;
+ 
+@@ -187,6 +195,18 @@ public:
+ 			m_multi_finger_motion_scale = config.touchpad_multi_finger_motion_scale;
+ 			m_two_finger_motion_scale = config.touchpad_two_finger_motion_scale;
+ 
++			const f64 diagonal = std::hypot(config.width, config.height);
++			if (diagonal > 0)
++				m_motion_scale_max_size = config.touchpad_motion_scale_max_size / diagonal;
++
++			// motion_scale() only knows how to slow motion down.
++			for (const f64 scale : {m_multi_finger_motion_scale, m_two_finger_motion_scale}) {
++				if (scale == 0 || scale > 1)
++					spdlog::warn("A motion scale of {} is not used: only values above 0 "
++						     "and up to 1 scale the motion",
++						     scale);
++			}
++
+ 			// The conditioning thinks in millimetres: without the size of the
+ 			// touchpad (width and height are centimetres) it stays off.
+ 			if (config.width > 0 && config.height > 0) {
+@@ -237,13 +257,18 @@ public:
+ 	 *
+ 	 * @param[in] contacts All currently active contacts.
+ 	 */
+-	void update(const std::vector<contacts::Contact<f64>> &contacts)
++	void update(const std::vector<contacts::Contact<f64>> &contacts, const f64 frame_ms)
+ 	{
+ 		// If the touch device is disabled ignore all inputs.
+ 		if (!m_enabled)
+ 			return;
+ 
+-		m_now = std::chrono::steady_clock::now();
++		// The time of the frame, not the time at which it happens to be processed: after a
++		// stall the frames arrive in a burst, and speeds measured across it would be absurd.
++		m_now = std::chrono::steady_clock::time_point {
++			std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++				std::chrono::duration<f64, std::milli> {frame_ms}),
++		};
+ 
+ 		// Find the inputs that need to be lifted
+ 		this->search_lifted(contacts);
+@@ -256,6 +281,7 @@ public:
+ 		if (m_blocked) {
+ 			this->lift_all();
+ 			m_active.clear();
++			m_gesture.clear();
+ 			m_smoothed.clear();
+ 			m_filters.clear();
+ 			m_motion.clear();
+@@ -322,6 +348,7 @@ public:
+ 		m_last.clear();
+ 		m_lift.clear();
+ 		m_active.clear();
++		m_gesture.clear();
+ 		m_smoothed.clear();
+ 		m_filters.clear();
+ 		m_motion.clear();
+@@ -396,7 +423,7 @@ private:
+ 	 */
+ 	void apply_lift_grace()
+ 	{
+-		const auto now = std::chrono::steady_clock::now();
++		const auto now = m_now;
+ 
+ 		for (const usize &index : m_current)
+ 			m_last_seen[index] = now;
+@@ -505,9 +532,24 @@ private:
+ 			if (it == m_motion.end())
+ 				continue;
+ 
++			/*
++			 * Only the fingers of a gesture coast, while there are two of them. What takes up their momentum is the
++			 * kinetic scrolling of the desktop; for the pointer there is no such thing,
++			 * and a finger that was lifted while it moved would carry the pointer on for
++			 * the grace period: 5 mm of finger travel after a flick at 90 mm/s.
++			 */
+ 			contacts::Contact<f64> held = it->second.contact;
+-			const f64 dt = std::chrono::duration<f64>(m_now - it->second.time).count();
+-			held.mean = it->second.contact.mean + it->second.velocity * std::clamp(dt, 0.0, 0.2);
++			if (m_gesture.size() >= 2) {
++				const f64 dt = std::chrono::duration<f64>(m_now - it->second.time).count();
++				held.mean += it->second.velocity * std::clamp(dt, 0.0, 0.2);
++			}
++
++			// Step by step: the contact stays where the coasting has put it. When the
++			// other finger of the gesture is lifted first, this one stops; it must not
++			// jump back to where it was last seen.
++			it->second.contact.mean = held.mean;
++			it->second.time = m_now;
++
+ 			this->emit_multitouch(held);
+ 
+ 			if (index == m_single_index)
+@@ -557,10 +599,20 @@ private:
+ 			if (!contact.stable.value_or(true))
+ 				continue;
+ 
+-			if (this->is_lifted(contact))
+-				m_active.erase(contact.index.value());
++			const usize index = contact.index.value();
++
++			if (this->is_lifted(contact)) {
++				m_active.erase(index);
++				m_gesture.erase(index);
++				continue;
++			}
++
++			m_active.insert(index);
++
++			if (m_motion_scale_max_size > 0 && contact.size.maxCoeff() > m_motion_scale_max_size)
++				m_gesture.erase(index);
+ 			else
+-				m_active.insert(contact.index.value());
++				m_gesture.insert(index);
+ 		}
+ 
+ 		// Contacts that are held by the lift grace period are in m_current and stay as they are.
+@@ -571,6 +623,13 @@ private:
+ 				++it;
+ 		}
+ 
++		for (auto it = m_gesture.begin(); it != m_gesture.end();) {
++			if (m_active.find(*it) == m_active.cend())
++				it = m_gesture.erase(it);
++			else
++				++it;
++		}
++
+ 		// The singletouch events follow one touch. When it is gone the next one takes over in
+ 		// the same frame, without a BTN_TOUCH release in between.
+ 		if (m_active.find(m_single_index) == m_active.cend() && !m_active.empty())
+@@ -643,9 +702,9 @@ private:
+ 		 * multi-finger one when unset.
+ 		 */
+ 		f64 scale = 1.0;
+-		if (m_active.size() == 2)
++		if (m_gesture.size() == 2)
+ 			scale = m_two_finger_motion_scale >= 0 ? m_two_finger_motion_scale : m_multi_finger_motion_scale;
+-		else if (m_active.size() >= 3)
++		else if (m_gesture.size() >= 3)
+ 			scale = m_multi_finger_motion_scale;
+ 
+ 		return (scale > 0 && scale < 1) ? scale : 1.0;
+@@ -674,6 +733,16 @@ private:
+ 		Vector2<f64> out = mean + m.offset;
+ 		out.x() = std::clamp(out.x(), 0.0, 1.0);
+ 		out.y() = std::clamp(out.y(), 0.0, 1.0);
++
++		/*
++		 * At the edge the offset is cut back to what was reported. Kept as it was, the
++		 * finger would first have to make up the excess before the position moved again:
++		 * after a scroll, a finger that stayed down found a strip of the pad dead in both
++		 * directions (as wide as the offset, 0.55 of the scrolled distance at a scale of
++		 * 0.45).
++		 */
++		m.offset = out - mean;
++
+ 		return out;
+ 	}
+ 
+diff --git a/src/apps/replay/main.cpp b/src/apps/replay/main.cpp
+index 40c1aac..755f397 100644
+--- a/src/apps/replay/main.cpp
++++ b/src/apps/replay/main.cpp
+@@ -131,7 +131,11 @@ public:
+ 			f64 fx = c.mean.x(), fy = c.mean.y();
+ 			if (c.index && !c.stable.value_or(true)) {
+ 				fx = fy = -1;
+-			} else if (c.index && m_filter_config.enabled()) {
++			} else if (c.index && !c.valid.value_or(true)) {
++				// The daemon does not report a rejected contact and forgets its filter.
++				m_filters.erase(*c.index);
++				fx = fy = -1;
++			} else if (c.index && m_info.is_touchpad() && m_filter_config.enabled()) {
+ 				auto it = m_filters.find(*c.index);
+ 				if (it == m_filters.end())
+ 					it = m_filters.emplace(*c.index, core::ContactFilter {m_filter_config}).first;
+diff --git a/src/core/generic/application.hpp b/src/core/generic/application.hpp
+index 8cdad6c..20714dc 100644
+--- a/src/core/generic/application.hpp
++++ b/src/core/generic/application.hpp
+@@ -5,6 +5,7 @@
+ 
+ #include "click-logic.hpp"
+ #include "config.hpp"
++#include "frame-clock.hpp"
+ #include "device.hpp"
+ #include "dft.hpp"
+ #include "errors.hpp"
+@@ -92,6 +93,11 @@ protected:
+ 	 */
+ 	DftStylus m_dft;
+ 
++	/*
++	 * When the frame that is being processed was measured.
++	 */
++	FrameClock m_frame_clock {};
++
+ 	/*
+ 	 * Haptic touchpads: the click thresholds for the situation on the pad, and what the
+ 	 * device last said about its button.
+@@ -140,6 +146,17 @@ public:
+ 	 */
+ 	void process(const gsl::span<u8> data)
+ 	{
++		using clock = std::chrono::steady_clock;
++
++		// The header of a report: its ID and the time on the device's own clock.
++		std::optional<u16> stamp = std::nullopt;
++		if (data.size() >= 3)
++			stamp = gsl::narrow_cast<u16>(data[1] | (data[2] << 8));
++
++		m_frame_clock.advance(
++			std::chrono::duration<f64, std::milli>(clock::now().time_since_epoch()).count(),
++			stamp);
++
+ 		this->on_data(data);
+ 	}
+ 
+@@ -216,8 +233,7 @@ protected:
+ 	 */
+ 	virtual f64 frame_time_ms()
+ 	{
+-		using clock = std::chrono::steady_clock;
+-		return std::chrono::duration<f64, std::milli>(clock::now().time_since_epoch()).count();
++		return m_frame_clock.now();
+ 	}
+ 
+ 	/*!
+diff --git a/src/core/generic/config.hpp b/src/core/generic/config.hpp
+index 5603403..b9cca34 100644
+--- a/src/core/generic/config.hpp
++++ b/src/core/generic/config.hpp
+@@ -40,6 +40,7 @@ public:
+ 	f64 touchpad_position_smoothing = 0;
+ 	f64 touchpad_multi_finger_motion_scale = 1.0;
+ 	f64 touchpad_two_finger_motion_scale = -1.0;	/* < 0: same as MultiFingerMotionScale */
++	f64 touchpad_motion_scale_max_size = 0;	/* cm: a longer touch is no finger of a gesture; 0: off */
+ 	f64 touchpad_hysteresis_mm = 0.25;
+ 	f64 touchpad_filter_min_cutoff = 0;	/* Hz; <= 0: no adaptive low-pass */
+ 	f64 touchpad_filter_beta = 0;		/* Hz per mm/s */
+diff --git a/src/core/generic/frame-clock.hpp b/src/core/generic/frame-clock.hpp
+new file mode 100644
+index 0000000..17c7aa2
+--- /dev/null
++++ b/src/core/generic/frame-clock.hpp
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef IPTSD_CORE_GENERIC_FRAME_CLOCK_HPP
++#define IPTSD_CORE_GENERIC_FRAME_CLOCK_HPP
++
++#include <common/types.hpp>
++
++#include <algorithm>
++#include <cmath>
++#include <optional>
++
++namespace iptsd::core {
++
++/*!
++ * The time of a frame in milliseconds, on the clock of the sensor where that can be trusted.
++ *
++ * The time at which a frame is processed is not the time at which it was measured. When the
++ * daemon is held up for a few frames it then gets them in a burst, a fraction of a millisecond
++ * apart, and everything that divides a distance by the time between two frames is off by
++ * orders of magnitude: a finger that was stopping looks like a flick.
++ *
++ * Every report starts with a 16 bit counter of the device. On the Surface Laptop 7 touchpad it
++ * counts 100 microseconds, frames are 80 +- 2 counts apart, and it agrees with the host's
++ * clock across pauses. Whether the counter of a device means that is not known in advance, so
++ * it is compared with the host's clock first: over CALIBRATION intervals of ordinary length it
++ * has to show the same time to within a fifth. Until then, and for a device that fails, the
++ * host's clock is used, as it was before.
++ *
++ * The counter wraps after 6.5 seconds. An interval is taken from it only when the host's clock
++ * says that less than three seconds passed, and that the two differ by less than a second.
++ */
++class FrameClock {
++private:
++	// 100 microseconds.
++	static constexpr f64 TICK_MS = 0.1;
++
++	// The intervals that are compared, and what counts as an ordinary one in milliseconds.
++	static constexpr usize CALIBRATION = 32;
++	static constexpr f64 ORDINARY_MIN = 2;
++	static constexpr f64 ORDINARY_MAX = 50;
++
++	enum class State { Calibrating, Device, Host };
++
++	State m_state = State::Calibrating;
++	usize m_intervals = 0;
++	f64 m_host_sum = 0;
++	f64 m_device_sum = 0;
++
++	bool m_running = false;
++	f64 m_now = 0;
++	f64 m_host = 0;
++	u16 m_stamp = 0;
++
++public:
++	/*!
++	 * The time of the current frame in milliseconds. It only grows.
++	 */
++	[[nodiscard]] f64 now() const
++	{
++		return m_now;
++	}
++
++	/*!
++	 * Whether the time comes from the device's counter.
++	 */
++	[[nodiscard]] bool device_time() const
++	{
++		return m_state == State::Device;
++	}
++
++	/*!
++	 * Moves on to the next frame.
++	 *
++	 * @param[in] host The host's monotonic clock in milliseconds, now.
++	 * @param[in] stamp The counter in the header of the report, if it has one.
++	 */
++	void advance(const f64 host, const std::optional<u16> stamp)
++	{
++		if (!m_running || !stamp.has_value()) {
++			// The first frame, or a report without a header: the host's clock.
++			m_now = m_running ? m_now + std::max(host - m_host, 0.0) : host;
++		} else {
++			const f64 host_dt = std::max(host - m_host, 0.0);
++			const f64 device_dt =
++				static_cast<f64>(static_cast<u16>(stamp.value() - m_stamp)) * TICK_MS;
++
++			if (m_state == State::Calibrating)
++				this->calibrate(host_dt, device_dt);
++
++			const bool usable = m_state == State::Device && device_dt > 0 && host_dt < 3000 &&
++					    std::abs(host_dt - device_dt) < 1000;
++
++			m_now += usable ? device_dt : host_dt;
++		}
++
++		m_running = true;
++		m_host = host;
++
++		if (stamp.has_value())
++			m_stamp = stamp.value();
++	}
++
++private:
++	void calibrate(const f64 host_dt, const f64 device_dt)
++	{
++		// Bursts and pauses say nothing about the counter.
++		if (host_dt < ORDINARY_MIN || host_dt > ORDINARY_MAX)
++			return;
++
++		m_host_sum += host_dt;
++		m_device_sum += device_dt;
++
++		if (++m_intervals < CALIBRATION)
++			return;
++
++		const f64 ratio = m_device_sum / m_host_sum;
++		m_state = (ratio > 0.8 && ratio < 1.25) ? State::Device : State::Host;
++	}
++};
++
++} // namespace iptsd::core
++
++#endif // IPTSD_CORE_GENERIC_FRAME_CLOCK_HPP
+diff --git a/src/core/linux/config-loader.hpp b/src/core/linux/config-loader.hpp
+index bcb4cb1..0e176d7 100644
+--- a/src/core/linux/config-loader.hpp
++++ b/src/core/linux/config-loader.hpp
+@@ -226,6 +226,7 @@ private:
+ 		this->get(ini, "Touchpad", "PositionSmoothing", m_config.touchpad_position_smoothing);
+ 		this->get(ini, "Touchpad", "MultiFingerMotionScale", m_config.touchpad_multi_finger_motion_scale);
+ 		this->get(ini, "Touchpad", "TwoFingerMotionScale", m_config.touchpad_two_finger_motion_scale);
++		this->get(ini, "Touchpad", "MotionScaleMaxSize", m_config.touchpad_motion_scale_max_size);
+ 		this->get(ini, "Touchpad", "HysteresisMm", m_config.touchpad_hysteresis_mm);
+ 		this->get(ini, "Touchpad", "FilterMinCutoff", m_config.touchpad_filter_min_cutoff);
+ 		this->get(ini, "Touchpad", "FilterBeta", m_config.touchpad_filter_beta);
+-- 
+2.56.1
+

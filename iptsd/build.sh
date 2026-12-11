@@ -29,7 +29,8 @@ git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q origin
 git checkout -q --detach "$BASE"
 git am --abort 2>/dev/null || true
 echo "== applying $(ls "$D"/patches/*.patch | wc -l) patches =="
-git -c user.name=installer -c user.email=installer@localhost am -q "$D"/patches/*.patch
+# commit.gpgsign=false: with signing switched on in the user's git configuration every patch would ask for the key, or fail
+git -c user.name=installer -c user.email=installer@localhost -c commit.gpgsign=false am -q "$D"/patches/*.patch
 rm -rf build
 # werror=false: iptsd defaults to -Werror and LTO, and with the libraries linked statically the LTO
 # link recompiles their code under the project's flags; GCC 16 then reports a -Wstringop-overflow

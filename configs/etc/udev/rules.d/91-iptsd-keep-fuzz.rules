@@ -1,0 +1,20 @@
+# iptsd's virtual touchpad: keep libinput's hysteresis margin across udev "change" events.
+#
+# iptsd announces a fuzz on the position axes ([Touchpad] HysteresisMm). libinput's
+# 90-libinput-fuzz-override.rules moves it into LIBINPUT_FUZZ_* properties when the device appears and
+# sets the kernel's fuzz to zero. On a later "change" event (udevadm trigger, which package scriptlets
+# run) there is no kernel fuzz left to read, and the properties, which are built anew for every event,
+# would be gone: the next libinput context (a new login) would start without the hysteresis, and the
+# pointer would jitter under a resting finger until iptsd restarts. libinput's rule says so itself
+# ("if this rule is triggered more than once, we'll lose the fuzz information").
+# Take the properties that are missing from the device's database, where the first event left them.
+ACTION=="remove", GOTO="iptsd_keep_fuzz_end"
+KERNEL!="event*", GOTO="iptsd_keep_fuzz_end"
+ATTRS{name}!="IPTSD Virtual Touchpad*", GOTO="iptsd_keep_fuzz_end"
+
+ENV{LIBINPUT_FUZZ_00}=="", IMPORT{db}="LIBINPUT_FUZZ_00"
+ENV{LIBINPUT_FUZZ_01}=="", IMPORT{db}="LIBINPUT_FUZZ_01"
+ENV{LIBINPUT_FUZZ_35}=="", IMPORT{db}="LIBINPUT_FUZZ_35"
+ENV{LIBINPUT_FUZZ_36}=="", IMPORT{db}="LIBINPUT_FUZZ_36"
+
+LABEL="iptsd_keep_fuzz_end"

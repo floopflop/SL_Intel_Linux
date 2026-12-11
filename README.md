@@ -43,7 +43,7 @@ Before you start:
 | Webcam frame rate | 18.8 fps and a wrong pixel rate: the sensor runs from a 12 MHz clock, the driver only knows 19.2 MHz | Accept 12 MHz and scale both PLL multipliers (400 to 640) | `ov02c10` module |
 | Webcam trails | Flickering horizontal line fragments behind moving objects: IPU7 capture DMA does not snoop the CPU caches and the driver flushes buffers only once | Flush each buffer before it is queued and when it is dequeued | `intel-ipu7-isys` module |
 | Webcam picture | Flat, uncalibrated software ISP: vignetting, poor white balance, slow and bright exposure, noise, mains flicker bands | Lens shading from the module EEPROM, shading-aware AWB, fast exposure control with frame-length extension, anti-banding, spatial + temporal denoise, YUYV output for V4L2 apps | `libcamera/` patch + tuning |
-| Touchpad | Blinks at the end of gestures, twitchy cursor after resume, two close fingers merged, scroll too fast, no palm rejection; iptsd stopped until the next boot or resume by package updates that run `udevadm trigger`; pointer twitching at touch-down and lift-off, slow motion in steps | Tracker-level lift grace, evdev fuzz (libinput hysteresis), cluster merging in the detector, motion scaling, thresholds, libinput palm quirk, udev rule that survives `change` events; motion conditioning per contact (speed-adaptive low-pass, settling after touch-down, no motion from a leaving finger, coasting for flicks only) | `iptsd/` patches + `configs/` |
+| Touchpad | Blinks at the end of gestures, twitchy cursor after resume, two close fingers merged, scroll too fast, no palm rejection; iptsd stopped until the next boot or resume by package updates that run `udevadm trigger`; pointer twitching at touch-down and lift-off, slow motion in steps; pointer dead, slow or scrolling while a palm rests on the pad | Tracker-level lift grace, evdev fuzz (libinput hysteresis), cluster merging in the detector, motion scaling, thresholds, libinput palm quirk, udev rule that survives `change` events; motion conditioning per contact (speed-adaptive low-pass, settling after touch-down, no motion from a leaving finger, coasting for flicks only); finger count and touch state taken from the touches that are reported, not from every contact | `iptsd/` patches + `configs/` |
 | Keyboard dead at login screen | SAM keyboard appears ~8 s into boot, while the greeter starts | Load `surface_aggregator_registry` and `surface_hid` early | `configs/etc/modules-load.d` |
 | Keyboard, battery, power button dead for a whole boot | `surface_serial_hub: failed to setup IRQ`: when the SAM driver loads before the Lunar Lake pin controller (it does once it sits in the initramfs), its wake-GPIO lookup fails and the driver gives up instead of deferring | modprobe softdep loading `pinctrl_intel_platform` first | `configs/etc/modprobe.d` |
 | Camera gone after a DKMS build | dracut copies every out-of-tree module and its dependencies into the initramfs; the IPU7 driver then probes there without its firmware and never recovers | dracut omit list for the camera and audio modules | `configs/etc/dracut.conf.d` |
@@ -98,7 +98,7 @@ can also pull in the newest kernel's `kernel-core` without its `kernel-modules` 
 `kernel-devel-matched` dependency); `install.sh deps` completes such a kernel.
 
 **Touchpad.** `iptsd/build.sh` clones the alex-lentz fork of iptsd (it carries the Sensel haptic
-touchpad support this laptop needs), applies the thirteen patches in `iptsd/patches/`, and builds it
+touchpad support this laptop needs), applies the seventeen patches in `iptsd/patches/`, and builds it
 with fmt, spdlog and inih from iptsd's own meson wraps, linked statically: the installed binaries
 depend only on the toolchain's runtime (glibc, libstdc++, libgcc_s). The distribution's sonames of
 two of them changed with this release (Fedora 44 to 45: fmt 11 to 12, spdlog 1.15 to 1.17; inih is
@@ -110,17 +110,21 @@ device's properties from the matching rules at every event, so after a bare `ude
 udisks2 and nvme-cli package scriptlets run one at every update) the touchpad's hidraw node lost its
 systemd tag, systemd stopped the iptsd service bound to it, and nothing started it again before the
 next boot. `install.sh iptsd` installs everything to `/usr/local` together with the tuned configuration
-(`configs/etc/iptsd.d/`), the libinput palm quirk and a service that restarts iptsd after resume (the
+(`configs/etc/iptsd.d/`), the libinput palm quirk, a udev rule that keeps libinput's hysteresis margin
+across `change` events, and a service that restarts iptsd after resume (the
 touchpad firmware falls back to its native mode after sleep), rebuilding first when the built tree is
 missing, still linked dynamically, has lost its libraries, or was configured by another meson
 version. GNOME users may also want click-method `fingers` and tap-to-click.
 
 **Webcam.** `libcamera/libcamera-0.7.2-sl7.patch` is a patch against libcamera 0.7.2 (the version
-in Fedora 44). On Fedora, `libcamera/fedora-rpm.sh` rebuilds the distribution's source package with
-it and `install.sh libcamera` installs and version-locks the result, installs the tuning file
+in Fedora 44 and 45). On Fedora, `libcamera/fedora-rpm.sh` rebuilds the distribution's source package with
+it, again whenever Fedora has a newer source release or the patch changed, and `install.sh libcamera`
+installs and version-locks the result, installs the tuning file
 `libcamera/tuning/ov02c10.yaml` and restarts WirePlumber. On other distributions
 `libcamera/source-build.sh` builds 0.7.2 from source with the same options and the installer copies
-it over the system libcamera (pin the package afterwards). GNOME Camera, Firefox and other PipeWire
+it over the system libcamera as root-owned files (pin the package afterwards). It then checks that
+programs really load that copy, and does not install the tuning file otherwise: the stock library
+rejects it. GNOME Camera, Firefox and other PipeWire
 clients use the camera directly; V4L2-only applications (Zoom) need `pipewire-v4l2`:
 `tools/zoom-camera.sh` launches Zoom through it.
 
@@ -133,7 +137,8 @@ the chain with those numbers: volume, correction EQ per speaker, a low shelf and
 the volume drops (up to +20 dB below 100 Hz and +10 dB in the top octave) with a 60 Hz notch, a 4-band
 compressor, seven narrow-band limiters between 135 and 800 Hz and a look-ahead limiter at -0.5 dBFS.
 `audio/tests/check.py` drives the compiled plugin offline and compares it with the JSON (response within
-0.15 dB at every volume step, each limiter at its limit, nothing above the ceiling under hostile input);
+0.15 dB at every volume step, each limiter at its limit, nothing above the ceiling under hostile input,
+nor behind a model of the sound card's own high-pass, which comes after the plugin);
 `audio/install.sh` refuses to install a plugin that fails. WirePlumber's software-DSP hook loads the
 plugin as the sink "Surface Laptop Speakers" whenever the built-in speaker sink exists and hides the raw
 sink from applications; the sink's volume is handed to the plugin instead of being applied by PipeWire,
@@ -143,23 +148,28 @@ plugin is ever missing, what reaches the speakers directly is quiet instead of f
 card the generic compressor is switched off and the DSP's
 speaker volume lowered by 4 dB, which keeps the highest level the amplifier can see where the stock path
 had it (about -4 dBFS): the amplifier runs without the protection firmware it has on Windows. The DSP's
-100 Hz high-pass stays, so Microsoft's two high-passes (50 and 75 Hz) are replaced by one at 35 Hz.
+100 Hz high-pass stays, so Microsoft's two high-passes (50 and 75 Hz) are replaced by one at 35 Hz. That
+filter sits behind the plugin's ceiling, and a high-pass lets the peaks of hard-clipped bass grow again
+(by up to 7 dB for a square wave), so the plugin runs a copy of it and holds the ceiling for its output too.
 Measured on the 13.8" with a USB microphone (`audio/measure.py`, stepped tones; log of 2026-12-10): the
 raw speakers are 23 dB down at 200 Hz and 7 dB up at 5 kHz against the midrange, the processed sound stays
 within about 10 dB from 160 Hz to 12.5 kHz, the change matches the filter model within 1 dB, the bass is
-clean (2 to 7% distortion, no buzz) at the highest level this setup can send, and below 160 Hz the
+clean (2 to 7% distortion, no buzz) at -6 dBFS at the amplifier, 1.5 dB under the highest level this
+setup can send, and below 160 Hz the
 speakers fall by 12 dB per octave, so a lower DSP high-pass would add nothing audible. The bass lift
 therefore follows Microsoft's tables all the way; the treble lift stops 15 dB down, where it measured
 level with the midrange (`Bass limit`, `Treble limit` below). Microsoft's files are not in this repository and the header generated from them
-must not be committed. Headphones, HDMI and Bluetooth are untouched. `./audio/install.sh remove` goes
-back to the stock path.
+must not be committed. Headphones, HDMI and Bluetooth are untouched. Running `./audio/install.sh` again
+(after a `git pull`, or when `status` says so) keeps the volume and what you changed in the tuning file.
+`./audio/install.sh remove` goes back to the stock path.
 
 **Terminal scrolling (optional).** GTK4 delivers touchpad scrolling in pixels and wheel scrolling in
 notches; VTE's GTK4 build hands the deltas to mouse-capturing programs unconverted, so each pixel of
 finger travel is one wheel click (and, on the alternate screen, `ceil(rows/10)` fake arrow keys). Plain
 shell scrollback is unaffected (Ptyxis lets GTK scroll it, at the same speed as every GTK4 app), which
 is why only TUI programs feel wrong. `vte/vte-touchpad-scroll-units.patch` divides pixel deltas by the
-cell size; `vte/fedora-rpm.sh` rebuilds the distribution's `vte291` source package with it and
+cell size; `vte/fedora-rpm.sh` rebuilds the distribution's `vte291` source package with it (again
+whenever Fedora has a newer source release or the patch changed, otherwise it says "up to date") and
 `install.sh vte` installs and version-locks the result (`vte291`, `vte291-gtk4`, `vte-profile`), then
 terminals need a restart. Application-side knobs cannot do this: Claude Code, for instance, scrolls at
 least one line per wheel event in GTK terminals, so `CLAUDE_CODE_SCROLL_SPEED` below 1 has no effect
@@ -174,16 +184,18 @@ package (it says so if the patch needs porting).
 ## Tuning knobs
 
 `/etc/iptsd.d/99-surface-laptop-7-touchpad.conf`: `ActivationThreshold`/`DeactivationThreshold`
-(24/20), `PeakSuppressionRadius`/`Factor` (2 / 0.3, keeps close fingers apart), `LiftGraceMs` (50),
+(24/20), `PeakSuppressionRadius`/`Factor` (2 / 0.3, keeps close fingers apart), `LiftGraceMs` (30: how long a contact that disappeared is held before it is reported lifted; it
+bridges three missing frames),
 `TwoFingerMotionScale` (0.45, scroll/pinch speed), `MultiFingerMotionScale` (0.6, three-finger
-gestures), `HysteresisMm` (0.12, libinput's dead zone: the travel before the pointer starts or
+gestures), `MotionScaleMaxSize` (1.68 cm, libinput's palm size: a longer touch, a resting thumb, is not
+counted as a finger for those two scales), `HysteresisMm` (0.12, libinput's dead zone: the travel before the pointer starts or
 reverses). Pointer feel, all per contact and in mm and mm/s: `FilterMinCutoff` (2.0 Hz; lower is
 steadier at rest and slower to start), `FilterBeta` (0.6; higher follows fast motion more closely
 and lets more noise into slow motion), `SettleMs`/`SettleSpeed` (150 / 8: after touch-down, motion
 slower than this is ignored for that long), `BreakDrop`/`BreakSpeed` (0.12 / 30: a slow finger
 whose signal has dropped this far is leaving and does not move the pointer), `CoastMinSpeed` (60:
-only a lift faster than this keeps its momentum; lower it if flicks stop dead, raise it if the
-pointer or a scroll drifts on after you stop). The file explains each with the measurement behind
+only a two-finger lift faster than this keeps its momentum; lower it if scroll flicks stop dead, raise
+it if a scroll drifts on after you stop; one finger never coasts). The file explains each with the measurement behind
 it. Restart with `sudo systemctl restart 'iptsd@*'`.
 The click: `sl7-touchpad` chooses how hard a press has to be and how strong the haptic tick is, without
 sudo and without restarting anything. Run it with no arguments and adjust both with single keys while
@@ -197,9 +209,13 @@ what is on the pad changes; iptsd now does the same, with the same table (`Click
 and `HapticIntensity` under `[Touchpad]`). Adaptive means: two fingers need about 50 g more than one and
 three about 200 g more, a held click lets go only at 20 g with the finger at rest and only when the
 finger lifts during a drag, and a finger that is moving fast, or several moving fingers, cannot click at
-all. `sl7-touchpad` writes `/etc/iptsd.d/99-zz-touchpad-settings.conf` (writable for the wheel group),
-and iptsd applies a change within a second during a touch, otherwise at the next touch. The standard
-HID setting for click force is in the pad's descriptor too; the firmware acknowledges it and ignores it.
+all. A palm cannot click and is not counted as a finger; for the click a palm is a contact longer than
+2.5 cm, or longer than 1.7 cm within 1 cm of the left or right edge (`ClickPalmSize`, `ClickPalmEdge`,
+`ClickPalmEdgeSize`). A thumb laid flat is shorter than that and clicks like a finger, also to hold the
+button while another finger drags. `sl7-touchpad` writes `/etc/iptsd.d/99-zz-touchpad-settings.conf`
+(writable for the administrators' group, wheel or sudo), and iptsd applies a change within a second
+during a touch, otherwise at the next touch. The standard HID setting for click force is in the pad's
+descriptor too; the firmware acknowledges it and ignores it.
 
 `~/.config/sl7-audio/speaker-graph.conf`, the `control` block of the speaker plugin: `Enable` (0 passes
 the sound through with only the volume applied, to compare), `Bass limit` and `Treble limit` (60 and 15:
@@ -305,8 +321,8 @@ rebuilt the modules and the version lock kept libcamera).
 
 ## Diagnostics
 
-`tools/`: `sl7-touchpad` (click weight and haptic strength; installed to `/usr/local/bin`), `haptic.py` (root; send click thresholds or tick strength straight to the pad, for experiments), `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; raw heatmap +
-evdev recording with prompted gestures), `capture-feel.py` (root; a listen-only recording of the
+`tools/`: `sl7-touchpad` (click weight and haptic strength; installed to `/usr/local/bin`), `haptic.py` (root; send click thresholds or tick strength straight to the pad, for experiments), `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; restarts iptsd when done; raw heatmap +
+evdev recording with prompted gestures), `capture-feel.py` (root; `capture-feel.py palm` for thumbs and palms; a listen-only recording of the
 raw reports with timestamps and of the touchpad's input nodes, prompted for landing, lifting, slow
 motion, clicks and flicks; iptsd keeps running and `iptsd-replay` reads the result), `metrics.py` and `hmstats.py` (analyse an
 `iptsd-replay` run of such a recording: `iptsd/src/build/src/iptsd-replay <raw.bin>`).

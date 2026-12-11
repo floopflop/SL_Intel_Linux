@@ -4,13 +4,15 @@
 Run as root, in a terminal you can see while using the touchpad:
 
     sudo tools/capture-feel.py        # about three and a half minutes; each gesture is prompted
+    sudo tools/capture-feel.py palm   # about three minutes: thumbs and palms (engineering log, 2026-12-11)
 
 It only listens. tools/capture2.sh uses iptsd-dump, which switches the touchpad back to its
 single-touch mode when it stops (Runner::run), after which the running iptsd receives nothing until
 it is restarted. This recorder reads the same hidraw node next to iptsd, never sets a mode, and
 stamps every report with the monotonic clock, which iptsd-dump does not.
 
-Files, written to captures/ (ignored by git) and handed to the invoking user:
+Files, written to captures/ (ignored by git) and handed to the invoking user (palm-<time>.* for the
+palm session):
   feel-<time>.bin         every raw HID report, in iptsd-dump's format (iptsd-replay reads it)
   feel-<time>.idx         one line per record of the .bin: ordinal, kind, time, size, report id,
                           the device's own 16-bit timestamp, byte offset
@@ -32,6 +34,28 @@ EVIOCSCLOCKID = 0x400445A0           # _IOW('E', 0xa0, int)
 CLOCK_MONOTONIC = 1
 EV_FMT = "llHHi"                     # struct input_event on 64-bit
 EV_SIZE = struct.calcsize(EV_FMT)
+
+
+# The palm session: what a flat thumb and a resting palm look like to the contact finder, what force they
+# put on the pad, and what reaches libinput while they are there.
+PALM_PHASES = [
+    ("rest", "Hands OFF the touchpad.", 3),
+    ("thumb-tip-click", "Click about 5 times with the TIP or side of your thumb, the way you normally would. "
+                        "(Real clicks: keep the pointer over this terminal.)", 10),
+    ("thumb-flat-click", "Lay your thumb FLAT on the pad and press to click, about 5 times. Lift between presses.", 12),
+    ("thumb-flat-rest", "Lay your thumb flat near the bottom of the pad and just REST it there. No pressing.", 6),
+    ("thumb-drag", "Press and HOLD a click with a FLAT thumb, move your index finger around, release the thumb. "
+                   "About 3 times.", 16),
+    ("thumb-rest-point", "Rest the flat thumb at the bottom WITHOUT pressing and move the pointer with your index finger.", 10),
+    ("palm-rest", "Rest the heel of your hand on the pad the way it lands while typing. Hold, lift, and repeat "
+                  "with more and with less palm, each hand in turn.", 14),
+    ("palm-point-light", "Rest a LITTLE palm on the pad and move the pointer around with a finger.", 12),
+    ("palm-point-heavy", "Rest a LOT of palm on the pad and move the pointer around with a finger.", 12),
+    ("palm-click", "With a palm resting on the pad, click with a finger about 5 times.", 10),
+    ("typing", "Type on the keyboard the way you normally do, palms where they fall. Do not use the pad on purpose. "
+               "(Keys are not recorded.)", 12),
+    ("palm-press", "Lean on the pad with your palm ALONE, as hard as it ever gets by accident, about 3 times.", 8),
+]
 
 
 def hidiocgfeature(length):          # _IOC(_IOC_WRITE | _IOC_READ, 'H', 7, length)
@@ -57,6 +81,9 @@ PHASES = [
     ("scroll-slow", "TWO fingers: scroll slowly, stop precisely, lift. Repeat.", 10),
     ("taps", "Tap lightly with ONE finger about once per second, at different spots.", 8),
 ]
+
+
+SETS = {"feel": PHASES, "palm": PALM_PHASES}
 
 
 def parse_reports(desc):
@@ -235,8 +262,8 @@ def show(text):
     sys.stdout.flush()
 
 
-def run_phases(rec, phases, grace):
-    done = []
+def run_phases(rec, phases, grace, done):
+    """Appends to done as it goes, so that an interrupted recording keeps the phases it finished."""
     for name, text, secs in phases:
         print("\n>>> NEXT: " + text)
         for n in range(grace, 0, -1):
@@ -255,12 +282,15 @@ def run_phases(rec, phases, grace):
                      "touch_frames": rec.touch_frames - frames0})
         show("    done   (%d touch frames)" % (rec.touch_frames - frames0))
         print()
-    return done
 
 
 def main():
+    session = sys.argv[1] if len(sys.argv) > 1 else "feel"
+    if session not in SETS:
+        sys.exit("usage: sudo %s [%s]" % (sys.argv[0], "|".join(SETS)))
+    plan = SETS[session]
     if os.geteuid() != 0:
-        sys.exit("run this as root: sudo %s" % sys.argv[0])
+        sys.exit("run this as root: sudo %s" % " ".join(sys.argv))
     here = os.path.dirname(os.path.abspath(__file__))
     out_dir = os.environ.get("CAPTURE_DIR") or os.path.join(here, "..", "captures")
     out_dir = os.path.abspath(out_dir)
@@ -304,14 +334,14 @@ def main():
 
     os.makedirs(out_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    base = os.path.join(out_dir, "feel-" + stamp)
+    base = os.path.join(out_dir, session + "-" + stamp)
     header = bytes(devinfo) + struct.pack("<I", len(desc)) + desc       # hidraw_devinfo, u32 size, descriptor
     rec = Recorder(base, hid_fd, ev_fds, header, touch_ids)
     rec.record("F", bytes(feature), time.monotonic())                   # iptsd's first get_feature: the metadata
 
-    total = sum(p[2] for p in PHASES) + grace * len(PHASES)
+    total = sum(p[2] for p in plan) + grace * len(plan)
     print("Touchpad recording: %d phases, about %d min %02d s. Nothing but the touchpad is recorded." %
-          (len(PHASES), total // 60, total % 60))
+          (len(plan), total // 60, total % 60))
     print("Each instruction is shown first, then a %d s countdown, then GO. Keep this terminal visible." % grace)
     print("raw device %s, iptsd: %s" % (hidraw, daemon))
     for k, d in ev_names.items():
@@ -321,7 +351,7 @@ def main():
     interrupted = False
     phases = []
     try:
-        phases = run_phases(rec, PHASES, grace)
+        run_phases(rec, plan, grace, phases)
     except KeyboardInterrupt:
         interrupted = True
         print("\ninterrupted: keeping what was recorded so far")
@@ -335,7 +365,7 @@ def main():
             pass
     interval = rec.frame_interval_ms()
     meta = {
-        "started": stamp, "kernel": os.uname().release, "hidraw": hidraw, "iptsd": daemon,
+        "started": stamp, "session": session, "kernel": os.uname().release, "hidraw": hidraw, "iptsd": daemon,
         "devinfo": list(struct.unpack("<Ihh", bytes(devinfo))), "descriptor_bytes": len(desc),
         "metadata_report": {"id": meta_report[0], "bytes": meta_report[1]}, "touch_report_ids": touch_ids,
         "evdev": ev_names, "evdev_clock": clock, "config": conf, "phases": phases, "interrupted": interrupted,

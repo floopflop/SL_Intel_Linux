@@ -7,23 +7,39 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 K=${1:-$(uname -r)}
 VER=${K%%-*}                                   # 7.2.11-200.fc44.x86_64 -> 7.2.11 ; 7.3.0-... -> 7.3.0
-case $VER in *.*.0) VER=${VER%.0};; esac       # x.y.0 is tagged vx.y
+IFS=. read -r V1 V2 V3 _ <<<"$VER.0"           # series and patch level; x.y.0 is tagged vx.y
+SERIES=$V1.$V2; PL=${V3:-0}
+case $PL in ''|*[!0-9]*) PL=0;; esac
+tag_of() { if [ "$1" -gt 0 ]; then echo "v$SERIES.$1"; else echo "v$SERIES"; fi; }
 B=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/plain
 SRC=$D/src
 I=drivers/staging/media/ipu7                    # used by both the fetch and the Kbuild layout below
 CACHE=${SOURCE_CACHE:-/var/cache/surface-laptop-7-intel}
 # The tag for this version may not exist yet (distribution builds can run ahead of the stable
-# tag); fall back to the previous patch levels of the same series and say so.
-tag_exists() { curl -sfL -m 30 -o /dev/null "$B/Makefile?h=$1"; }
+# tag); fall back to the previous patch levels of the SAME series and say so. Never to another
+# series: its sources would build against these headers and be wrong. Only a 404 means "no such
+# tag"; anything else (timeout, 5xx) is kernel.org not answering, and is no reason to go back.
+tag_state() {   # 0: exists, 1: does not exist, 2: no answer
+  local code t
+  for t in 1 2 3; do
+    code=$(curl -sL -m 30 -o /dev/null -w '%{http_code}' "$B/Makefile?h=$1" 2>/dev/null) || code=000
+    case $code in 200) return 0;; 404) return 1;; esac
+    [ $t -lt 3 ] && sleep 3
+  done
+  echo "kernel.org did not answer for tag $1 (HTTP $code)" >&2; return 2
+}
 if [ -n "${KERNEL_TAG:-}" ]; then TAG=$KERNEL_TAG
 else
-  TAG=v$VER; base=${VER%.*}; pl=${VER##*.}; [ "$pl" = "$base" ] && pl=0
+  TAG=$(tag_of "$PL")
   if [ -d "$CACHE/$TAG" ]; then :
   else
-    while ! tag_exists "$TAG"; do
-      [ "$pl" -gt 0 ] || { echo "no stable tag found for $VER"; exit 1; }
-      pl=$((pl - 1)); TAG=v$base.$pl; [ "$pl" = 0 ] && TAG=v$base
-      echo "tag v$VER not on kernel.org yet, trying $TAG"
+    while :; do
+      rc=0; tag_state "$TAG" || rc=$?
+      [ $rc = 0 ] && break
+      [ $rc = 1 ] || { echo "cannot check the tags; try again later, or set KERNEL_TAG=vX.Y.Z"; exit 1; }
+      [ "$PL" -gt 0 ] || { echo "no stable tag for the $SERIES series on kernel.org (a release candidate? set KERNEL_TAG, e.g. v$SERIES-rc5)"; exit 1; }
+      PL=$((PL - 1)); TAG=$(tag_of "$PL")
+      echo "tag for $VER not on kernel.org yet, trying $TAG"
     done
   fi
 fi

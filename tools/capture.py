@@ -33,6 +33,7 @@ PHASES = [
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "captures/touchpad-%s.jsonl" % time.strftime("%Y%m%d-%H%M%S")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     devs = find_devices()
     if not devs:
         sys.exit("no 045E:0C9F devices found")

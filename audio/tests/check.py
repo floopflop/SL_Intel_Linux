@@ -10,6 +10,7 @@ tests/harness.c with sine waves and hostile signals. Covered:
   2. the static curve of each compressor band
   3. each narrow-band limiter holding its band at the limit
   4. the output limiter's ceiling, the ceiling under hostile input (stress), and the output gain
+  5. the ceiling behind the DSP's high-pass, which comes after the plugin
 """
 import cmath
 import importlib.util
@@ -126,18 +127,20 @@ cases = [(0.0, 0, 1), (0.0, -4, 1), (-2.5, 0, 1), (-6.2, -4, 1), (-11.0, 0, 0), 
          (-26.0, -4, 1), (-45.0, 0, 0)]
 for vol, trim, dsp_hp in cases:
     for ch in (0, 1):
-        _, out = run("resp", ch, vol, trim, dsp_hp, 31, 60, 60, *FREQS)
+        rc, out = run("resp", ch, vol, trim, dsp_hp, 31, 60, 60, *FREQS)
         worst = 0.0
         for line in out.splitlines():
             f, g = line.split()
             worst = max(worst, abs(float(g) - reference(ch, float(f), vol, trim, dsp_hp)), key=abs)
-        verdict(worst < 0.15, f"volume {vol:+6.1f} dB, trim {trim:+3d}, {'substitute' if dsp_hp else 'Microsoft'} high-pass, "
+        # a harness that crashed or stopped early has no deviation either
+        complete = rc == 0 and len(out.splitlines()) == len(FREQS)
+        verdict(complete and worst < 0.15, ("" if complete else f"HARNESS FAILED (exit {rc}, {len(out.splitlines())} of {len(FREQS)} lines) ") + f"volume {vol:+6.1f} dB, trim {trim:+3d}, {'substitute' if dsp_hp else 'Microsoft'} high-pass, "
                 f"{'left ' if ch == 0 else 'right'}: {worst:.3f} dB")
 # lift limits
 for lim in (10.0, 0.0):
-    _, out = run("resp", 0, -30.0, 0, 1, 31, lim, lim, *FREQS)
-    worst = max(abs(float(l.split()[1]) - reference(0, float(l.split()[0]), -30.0, 0, 1, lim, lim)) for l in out.splitlines())
-    verdict(worst < 0.15, f"volume -30 dB with bass and treble lift limited to {lim:.0f} dB: {worst:.3f} dB")
+    rc, out = run("resp", 0, -30.0, 0, 1, 31, lim, lim, *FREQS)
+    worst = max([abs(float(l.split()[1]) - reference(0, float(l.split()[0]), -30.0, 0, 1, lim, lim)) for l in out.splitlines()] or [99.0])
+    verdict(rc == 0 and len(out.splitlines()) == len(FREQS) and worst < 0.15, f"volume -30 dB with bass and treble lift limited to {lim:.0f} dB: {worst:.3f} dB")
 
 # 2 ---------------------------------------------------------------------------------------------------
 print("2. compressor bands alone, full volume (expected level from Microsoft's threshold, ratio, pre-gain)")
@@ -192,6 +195,21 @@ for in_db in (-30.0, 6.0):
 for seed in (1, 2, 3, 4):
     rc, o = run("stress", 120, seed)
     verdict(rc == 0, f"stress seed {seed}: {o}")
+
+# 5 ---------------------------------------------------------------------------------------------------
+print("5. the ceiling behind the DSP's 100 Hz high-pass (hard-clipped bass, the worst case for it)")
+TRIM = -4
+worst = (-99.0, "")
+for enable in (1, 0):
+    for wave, name in ((1, "square"), (2, "sawtooth"), (0, "sine")):
+        for f in (20, 30, 45, 60, 80, 100, 150, 250):
+            for in_db in (0, 6):
+                rc, o = run("regrow", wave, f, in_db, enable, TRIM)
+                before, after = (float(x) for x in o.split()) if rc == 0 and o else (99.0, 99.0)
+                if after > worst[0]:
+                    worst = (after, f"{name} {f} Hz at {in_db:+d} dBFS, {'processing on' if enable else 'bypass'}")
+verdict(worst[0] <= lim + TRIM + 0.01, f"peak behind the high-pass, 96 hostile signals: at most {worst[0]:+.2f} dBFS ({worst[1]}); "
+        f"ceiling with the {TRIM} dB DSP trim: {lim + TRIM:+.1f}")
 
 print("ALL OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
