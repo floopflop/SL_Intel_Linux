@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Surface Laptop 7 Settings
+GenericName=Touchpad, Speakers and Camera
+Comment=Click weight, haptic feedback, scrolling, pointer feel, speaker tuning and camera of the Surface Laptop 7 under Linux
+Exec=sl7-settings
+Icon=io.github.floopflop.SL7Settings
+Terminal=false
+Categories=Settings;HardwareSettings;GTK;
+Keywords=touchpad;haptic;click;scroll;gesture;pointer;speakers;audio;camera;webcam;surface;
+StartupNotify=true

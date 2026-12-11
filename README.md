@@ -13,6 +13,7 @@ git clone https://github.com/floopflop/SL_Intel_Linux.git && cd SL_Intel_Linux
 sudo ./install.sh all          # then reboot
 ./install.sh status            # afterwards: everything should say patched / active / present
 ./install.sh audio             # optional, without sudo: Microsoft's speaker tuning (downloads 0.9 GB once)
+sl7-settings                   # a window for everything adjustable: touchpad, speakers, camera
 ```
 
 Before you start:
@@ -183,6 +184,35 @@ package (it says so if the patch needs porting).
 
 ## Tuning knobs
 
+**The window: `sl7-settings`** ("Surface Laptop 7 Settings" among the applications; `sudo ./install.sh gui`,
+part of `all`). It has every value of this section on four pages, each with its explanation, its unit and
+a button back to the default, and it never asks for a password:
+
+- Touchpad: click weight, adaptive click and feedback strength; scroll and swipe speed, the flick
+  threshold and the start of slow gestures; the pointer's filter, dead zone, landing and lifting; what
+  counts as a palm; contact detection. A change is felt at once: iptsd applies its whole configuration
+  while it runs, within a second during a touch and otherwise before the next touch. Two kinds wait
+  until nothing touches the pad: contact detection, and the dead zone, for which the touchpad
+  reconnects for a moment. The values go to `/etc/iptsd.d/99-zz-touchpad-settings.conf`, the file
+  `sl7-touchpad` writes too; it only holds what differs from the file below, so the defaults of this
+  repository keep applying to everything else.
+- Speakers (with `./install.sh audio`): the tuning on and off, bass and treble lift at low volume, the
+  volume curve, the single stages. A change goes to the running filter and into the graph file, so it
+  also holds after the next login. Changing the volume curve moves the volume slider along, quieter
+  step first, so the loudness stays where it is.
+- Camera: brightness, mains frequency, when the frame rate drops in low light, exposure steadiness,
+  noise reduction over time. The values are changed in the tuning file, which `install.sh gui` makes
+  writable for the administrators' group; what was changed is noted at the end of the file, and
+  `install.sh libcamera` carries it over into a newer tuning. The page offers to restart the camera
+  service (WirePlumber; sound pauses for a moment), after which the camera uses the new values.
+- Status: whether each part is installed and running, and the report of `./install.sh status`.
+
+It needs PyGObject with GTK 4 and libadwaita 1.5 or newer (on Fedora Workstation they are there).
+Scrolling a page never changes the slider or number under the pointer. `gui/tests/test_model.py` and
+`gui/tests/smoke.py` test it without a screen, on copies of the files.
+
+The same values by hand:
+
 `/etc/iptsd.d/99-surface-laptop-7-touchpad.conf`: `ActivationThreshold`/`DeactivationThreshold`
 (24/20), `PeakSuppressionRadius`/`Factor` (2 / 0.3, keeps close fingers apart), `LiftGraceMs` (30: how long a contact that disappeared is held before it is reported lifted; it
 bridges three missing frames),
@@ -201,7 +231,9 @@ slower than this is ignored for that long), `BreakDrop`/`BreakSpeed` (0.12 / 30:
 whose signal has dropped this far is leaving and does not move the pointer), `CoastMinSpeed` (60:
 only a two-finger lift faster than this keeps its momentum; lower it if scroll flicks stop dead, raise
 it if a scroll drifts on after you stop; one finger never coasts). The file explains each with the measurement behind
-it. Restart with `sudo systemctl restart 'iptsd@*'`.
+it. iptsd applies a changed file while it runs (since 2026-12-11; `journalctl -b -u 'iptsd@*'` then says
+"Settings changed: applied"); put your own values into a file that sorts after this one, which the
+installer overwrites.
 The click: `sl7-touchpad` chooses how hard a press has to be and how strong the haptic tick is, without
 sudo and without restarting anything. Run it with no arguments and adjust both with single keys while
 pressing the pad, or give the setting: `sl7-touchpad click light` (110 g; `medium` is 150 g, what the
@@ -219,7 +251,7 @@ all. A palm cannot click and is not counted as a finger; for the click a palm is
 `ClickPalmEdgeSize`). A thumb laid flat is shorter than that and clicks like a finger, also to hold the
 button while another finger drags. `sl7-touchpad` writes `/etc/iptsd.d/99-zz-touchpad-settings.conf`
 (writable for the administrators' group, wheel or sudo), and iptsd applies a change within a second
-during a touch, otherwise at the next touch. The standard HID setting for click force is in the pad's
+during a touch, otherwise before the next touch. The standard HID setting for click force is in the pad's
 descriptor too; the firmware acknowledges it and ignores it.
 
 `~/.config/sl7-audio/speaker-graph.conf`, the `control` block of the speaker plugin: `Enable` (0 passes
@@ -242,8 +274,10 @@ stops, -0.5), `flickerPeriod` (8333 us for 60 Hz mains, 10000 for 50 Hz, 0 off),
 (gain above which the frame rate drops for longer exposures, 12), `hysteresis` (0.1). Section
 `Denoise`: `temporalStrength` / `temporalChromaStrength` (0.5 / 0.75; lower if motion looks
 smeared, 0 to disable), `temporalMotionLow` / `High`, the `chroma` and `luma` spatial curves.
-Close and reopen the camera application after a change. `LIBCAMERA_SOFTISP_NOTEMPORAL=1` in the
-environment disables the temporal filter for comparisons.
+libcamera reads the file when it sets the camera up. For applications that reach the camera through
+PipeWire that is when WirePlumber starts: `systemctl --user restart wireplumber` (sound pauses for a
+moment). A program that uses libcamera itself, such as `cam`, reads it at its own start.
+`LIBCAMERA_SOFTISP_NOTEMPORAL=1` in the environment disables the temporal filter for comparisons.
 
 ## Troubleshooting
 
@@ -330,6 +364,7 @@ rebuilt the modules and the version lock kept libcamera).
 
 ## Diagnostics
 
+`gui/`: `sl7-settings`, the settings window (Tuning knobs), with its tests in `gui/tests/`.
 `tools/`: `sl7-touchpad` (click weight and haptic strength; installed to `/usr/local/bin`), `haptic.py` (root; send click thresholds or tick strength straight to the pad, for experiments), `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; restarts iptsd when done; raw heatmap +
 evdev recording with prompted gestures), `capture-feel.py` (root; `capture-feel.py palm` for thumbs and palms, `flick` for quick multi-finger flicks; a listen-only recording of the
 raw reports with timestamps and of the touchpad's input nodes, prompted for landing, lifting, slow

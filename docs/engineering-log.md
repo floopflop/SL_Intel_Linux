@@ -1908,3 +1908,97 @@ on copies: default for a tuning file without the control, a changed value kept, 
 Nothing was installed or played by me.
 Not known: the volume range and curve of this laptop's own endpoint under Windows 11.
 On the machine (user, after `./audio/install.sh`): "Much better".
+
+## 2026-12-11 afternoon: a window for all settings (`sl7-settings`); iptsd applies its whole configuration while it runs
+
+Request: "a gui app for all of the adjustable settings and controls that are a part of this project so I
+have easy access to them all. What's the best way to go about it?"
+
+What is adjustable, and where it lived: 30 keys of the iptsd configuration (root's file, restart of the
+daemon to apply, except the three click keys), 5 controls of the speaker plugin (the user's graph file,
+`pw-cli` for the running filter), 8 values of the camera tuning (root's file in /usr/share). A window on
+top of that as it was would have needed root for two of the three, and every touchpad change would have
+taken the pad away for a second or two. A setting for how the pad feels is judged with a finger on the
+pad, so that was the part to fix first.
+
+iptsd, patch 0020: the whole configuration is taken over when a file changes, not only ClickForce,
+ClickAdaptive and HapticIntensity.
+- `TouchDevice::configure()` holds what the constructor read; contacts on the pad stay where they are
+  reported (the motion scales work on the motion of a frame; the per-contact filters get the new
+  parameters and keep their state).
+- Contact detection needs a new finder, HysteresisMm a new input device (libinput reads the fuzz when the
+  device appears). Both wait for a frame without a contact, or happen at once when the last frame had none.
+- The files are looked at before the first frame after a pause, no longer after it: a change made with
+  nothing on the pad holds for the whole next touch.
+- The device is only told about the click when the click settings changed, and while frames come in the
+  plain thresholds are not sent ahead of the adaptive ones. Otherwise every reload would have sent
+  thresholds without the held-click rule for a frame: a slider is dragged with the button held.
+Checked: `iptsd-replay` prints the same for the three recordings as the build before (26659, 24108 and
+8848 lines); the 23 cases of `touchunit` pass; `reconfig` (8 cases, new): a device configured to B before
+the first touch, or between two touches, emits the same 22062 events as one made with B; the scroll
+scale changed during a scroll moves nothing; filter settings changed under a finger at 30 mm/s give steps
+of 0.125 to 0.263 mm for the finger's 0.24, none backwards; `livereload` (9 cases, new): runner and daemon
+on the Dec 4 recording with a stand-in for uinput and IPTSD_CONFIG_FILE rewritten at chosen frames: a
+tuning value applied 34 frames later and nothing else; HysteresisMm applied at once and the device made
+again 638 frames later at the first frame without a contact; ActivationThreshold likewise for the finder;
+a change before a 320 ms pause applied before the next frame is processed; a broken file changes nothing
+and warns once; of 8 reloads only the two click changes tell the device anything; HysteresisMm changed and
+changed back makes no device. All 20 patches apply and build from scratch (`iptsd/build.sh`).
+Test sources: `~/.cache/sl7-re/scripts/{reconfig,livereload,touchunit}.cpp`, built by `unit.sh`.
+
+The window, `gui/`: Python with GTK 4 and libadwaita, both already on the machine (PyGObject 3.58,
+GTK 4.24, libadwaita 1.10), so no new dependency and nothing to build.
+- `schema.py` is one table of every setting: key, title, explanation, range, step, unit, how it is shown.
+  The window and the tests are generated from it. Its fallback defaults are compared with iptsd's
+  `config.hpp` by a test, its key list with the shipped configuration (30 of 30).
+- `touchpad.py` writes `/etc/iptsd.d/99-zz-touchpad-settings.conf`, the file `sl7-touchpad` already had.
+  It only holds what differs from the other files; a value put back to the default leaves it. Lines it
+  does not know are kept. `tools/sl7-touchpad` used to rewrite the file with its three keys only and would
+  have deleted the window's values: it keeps everything else now.
+- `speakers.py` rewrites one value in the graph file (comment and layout kept, `audio/install.sh` still
+  finds it) and sends it to the running filter from a thread. Changing the volume curve moves the sink's
+  volume so that position^taper stays the same, and takes the quieter of the two steps first: 1.75 to 3
+  at 40 % sets the curve and then goes to 59 %; back, the slider goes down first.
+- `camera.py` changes single values of the tuning in place and notes each at the end of the file with
+  the value it replaced (`# sl7-settings: Agc.exposureValue = -0.2 (default -0.5)`), in front of the
+  document's end mark. That note is what makes a reset possible and what lets `install.sh libcamera`
+  carry a change into a newer tuning (`install_tuning`, `sl7-settings --keep-camera`): changed values
+  stay, unchanged ones follow the repository, a change that equals the new default stops being one.
+  A text that PyYAML cannot read, or reads differently, is not written. Reset gives the repository's
+  file back byte for byte.
+- When the camera reads the tuning: `SoftwareIsp`'s constructor, which runs when the pipeline handler
+  matches, so once per libcamera process. `wireplumber` has libcamera mapped here and `pipewire` has
+  not, so for desktop applications it is WirePlumber's start. The page offers that restart after a
+  change. (The README said "close and reopen the camera application"; that holds for `cam`, not for
+  applications behind PipeWire. From the source, not tried: I did not open the camera.)
+- Root is asked nowhere. `sudo ./install.sh gui` installs to /usr/local (launcher, package, desktop entry,
+  icon) and makes the camera tuning writable for the administrators' group, as the touchpad's file is.
+- Sliders and number fields take scroll events for themselves in GTK, so two-finger scrolling a settings
+  page changes whatever passes under the pointer. Their scroll controllers are switched off (not the
+  scrollbars', which are ranges too: the first version caught those).
+- Ranges stop where the pad would stop being usable for putting the value back: activation threshold 12
+  to 48, peak suppression factor from 0.1 (it multiplies the neighbours; 0 would leave single cells).
+- The files are watched: `sl7-touchpad click firm` in a terminal shows up in the open window.
+Checked without a screen: `gui/tests/test_model.py`, 33 checks on copies in a temporary directory
+(defaults, sections, constraints, unknown lines kept, both tools on one file, in-place shrinking,
+read-only files reported, one-line diffs of the graph, loudness kept across the curve, YAML structure
+equal but for the changed scalars, carry-over into a newer tuning). `gui/tests/smoke.py`, 15 checks: the
+real window on GTK's Broadway backend, driven through its own widgets, with pictures of every page that I
+looked at (Broadway without a browser does not always lay out or paint, so the pictures are drawn from the
+widgets directly). The window on this machine's real files, touching nothing: it shows 110 g, adaptive,
+feedback 75, the speaker and camera values as installed, the banner that the installed iptsd only applies
+the click settings, the banner that the camera tuning is not writable yet, and the 20 lines of
+`install.sh status`; the three files had the same checksums afterwards. The installer's part in a
+throwaway prefix: the files land, the launcher starts from there, a tuning with two changed values is
+reinstalled with both kept and the rest equal to the repository's.
+Not checked: the window on the real screen and under a finger (pictures only, light style); anything
+sent to PipeWire or the pad by it (the tests run dry); patch 0020 on the pad; `sudo ./install.sh gui` and
+`iptsd` themselves; the camera after a change; other distributions.
+On the machine (Dec 11, 15:50, after the user ran `install.sh iptsd` and `install.sh gui`): the installed
+iptsd is the build with patch 0020 and the installed window equals `gui/`; the camera tuning is writable
+for wheel. The journal has 18 reloads from the window in one minute, each "Settings changed: applied":
+ClickForce to 80 g and back to 110, HapticIntensity through 100, 0, 20, 100, 80, 75 to 80, then six
+changes of tuning values that say nothing about the click, as intended. No warning or error from iptsd
+since its start, and no touch device made again. The settings file holds what was left changed
+(HapticIntensity = 80). The user asked for the commit after that; no verdict on the look was given.
+Still not checked: a camera change with its restart, the volume curve moved from the window.

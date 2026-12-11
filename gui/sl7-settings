@@ -1,0 +1,43 @@
+#!/usr/bin/python3 -I
+"""Settings for the Surface Laptop 7 fixes of SL_Intel_Linux: touchpad, speakers, camera, status.
+
+    sl7-settings                          the window
+    sl7-settings --page speakers          open on a page: touchpad, speakers, camera, status
+    sl7-settings --keep-camera OLD NEW    print the camera tuning NEW with the values that were changed in OLD
+                                          (used by install.sh libcamera)
+
+Installed by `sudo ./install.sh gui`; it also runs from the checkout: gui/sl7-settings.
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+# in the checkout the package is next to this file; installed, it is in share/sl7-settings of the same prefix
+for path in (HERE, os.path.join(os.path.dirname(HERE), "share", "sl7-settings")):
+    if os.path.isdir(os.path.join(path, "sl7_settings")):
+        sys.path.insert(0, path)
+        break
+else:
+    sys.exit("sl7-settings: its files are missing; install with  sudo ~/SL_Intel_Linux/install.sh gui")
+
+
+def main(argv):
+    if argv[:1] == ["--keep-camera"] and len(argv) == 3:
+        from sl7_settings import camera
+        with open(argv[1], encoding="utf-8") as old, open(argv[2], encoding="utf-8") as new:
+            sys.stdout.write(camera.keep(old.read(), new.read()))
+        return 0
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    try:
+        from sl7_settings import app
+    except (ImportError, ValueError) as e:
+        sys.exit(f"sl7-settings needs GTK 4, libadwaita and PyGObject ({e}).\n"
+                 "Fedora: sudo dnf install python3-gobject gtk4 libadwaita\n"
+                 "Debian, Ubuntu: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1")
+    return app.main(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

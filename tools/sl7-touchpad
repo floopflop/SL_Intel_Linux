@@ -11,7 +11,8 @@
 
 No sudo: the settings go to /etc/iptsd.d/99-zz-touchpad-settings.conf, which `sudo ./install.sh iptsd` makes
 writable for the wheel group, and iptsd applies them while it runs: within a second during a touch, otherwise at
-the next touch. They hold across reboots.
+the next touch. They hold across reboots. The window for all settings of this project, sl7-settings, writes the
+same file; what it put there stays.
 
 Adaptive is what Windows does on this pad: a press needs more force with two fingers and more again with
 three, a held click lets go only at a light touch (at rest) or when the finger lifts (while dragging), and a
@@ -104,9 +105,37 @@ def describe(merged):
     return click, tick, ("on" if adaptive else "off") if force > 0 else "off (needs a click weight)"
 
 
+def others():
+    """What the settings file holds besides the three keys of this tool (sl7-settings writes the same file):
+    the remaining lines of [Touchpad], and the other sections as they are."""
+    touchpad, rest, section = [], [], None
+    names = {key.lower() for key in KEYS}
+    try:
+        lines = open(SETTINGS, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return touchpad, rest
+    for line in lines:
+        text = line.strip()
+        if text.startswith("["):
+            section = text.strip("[]").strip().lower()
+            if section != "touchpad":
+                rest.append(text)
+        elif not text or text.startswith(("#", ";")):
+            continue
+        elif section == "touchpad":
+            m = re.match(r"(\w+)\s*[=:]", text)
+            if not (m and m.group(1).lower() in names):
+                touchpad.append(text)
+        elif section:
+            rest.append(text)
+    return touchpad, rest
+
+
 def save(own):
-    lines = ["# Written by sl7-touchpad; iptsd applies changes to this file while it runs.", "[Touchpad]"]
+    touchpad, rest = others()
+    lines = ["# Written by sl7-settings and sl7-touchpad; iptsd applies changes to this file while it runs.", "[Touchpad]"]
     lines += [f"{key} = {own[key]}" for key in KEYS if key in own]
+    lines += touchpad + rest
     data = ("\n".join(lines) + "\n").encode()
     try:
         fd = os.open(SETTINGS, os.O_WRONLY)             # in place: the directory belongs to root

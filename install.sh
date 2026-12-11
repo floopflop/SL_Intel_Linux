@@ -6,6 +6,7 @@
 #   sudo ./install.sh iptsd      touchpad daemon fork with the fixes (builds first if needed), and sl7-touchpad
 #   sudo ./install.sh libcamera  patched libcamera 0.7.2 + OV02C10 tuning (Fedora RPM rebuild, or from source)
 #   sudo ./install.sh vte        optional, Fedora: VTE rebuilt so touchpad scrolling in Ptyxis/Console TUI programs is sane
+#   sudo ./install.sh gui        sl7-settings: a window for every adjustable setting (touchpad, speakers, camera)
 #   sudo ./install.sh deps       install build dependencies (Fedora; prints the list elsewhere)
 #        ./install.sh audio      optional, as your own user (no sudo): Microsoft's speaker tuning run by PipeWire (audio/install.sh)
 #        ./install.sh status     what is installed and active (no root needed)
@@ -119,7 +120,7 @@ cmd_deps() {
     dnf install -y --skip-unavailable dkms "kernel-devel-$K" "kernel-devel-matched-$K" gcc make curl python3 git \
       meson ninja-build gcc-c++ cmake eigen3-devel cli11-devel guidelines-support-library-devel \
       rpm-build rpmdevtools dnf5-plugins libcamera libcamera-tools pipewire-plugin-libcamera pipewire-v4l2 \
-      mokutil keyutils openssl 7zip alsa-utils
+      mokutil keyutils openssl 7zip alsa-utils python3-gobject gtk4 libadwaita
     complete_fedora_kernels
     # The libcamera version lock that cmd_libcamera adds hides every other libcamera package from dnf,
     # the source package included, so without disable_excludes this builddep fails with "No package
@@ -134,10 +135,12 @@ cmd_deps() {
   debian)
     echo "Install: sudo apt install dkms linux-headers-\$(uname -r) build-essential curl python3 meson ninja-build cmake"
     echo "  libeigen3-dev libcli11-dev libmsgsl-dev   (iptsd; fmt, spdlog and inih are built from meson wraps)"
-    echo "  and the libcamera build dependencies (apt build-dep libcamera), libcamera-tools, pipewire-v4l2";;
+    echo "  and the libcamera build dependencies (apt build-dep libcamera), libcamera-tools, pipewire-v4l2"
+    echo "  python3-gi gir1.2-gtk-4.0 gir1.2-adw-1   (sl7-settings, the settings window; libadwaita 1.5 or newer)";;
   arch)
     echo "Install: sudo pacman -S dkms linux-headers base-devel curl python meson ninja cmake eigen cli11 microsoft-gsl"
-    echo "  and the libcamera makedepends (see the libcamera PKGBUILD), libcamera-tools, pipewire-v4l2";;
+    echo "  and the libcamera makedepends (see the libcamera PKGBUILD), libcamera-tools, pipewire-v4l2"
+    echo "  python-gobject gtk4 libadwaita   (sl7-settings, the settings window)";;
   *) echo "Unknown distribution: install dkms, kernel headers for $K, gcc, make, curl, python3, meson, ninja, cmake, eigen3, CLI11, GSL, and the libcamera build dependencies (fmt, spdlog and inih are built from meson wraps).";;
   esac
 }
@@ -250,6 +253,26 @@ iptsd_needs_build() {
   [ -z "$(find "$D/iptsd/patches" "$D/iptsd/build.sh" -newer "$b/src/iptsd" -print -quit 2>/dev/null)" ] || return 0
   [ -n "$(iptsd_dynamic_deps "$b/src/iptsd")" ]
 }
+# The group whose members administer the machine: wheel on Fedora and Arch, sudo on Debian and Ubuntu.
+admin_group() { local ag=root g; for g in sudo wheel; do if getent group $g >/dev/null; then ag=$g; fi; done; echo "$ag"; }
+
+# sl7-settings changes single values of the camera tuning in place. Once the window is installed the file
+# is writable for the administrators' group, as the touchpad's settings file is.
+tuning_for_gui() {   # $1 = the installed tuning file
+  [ -x /usr/local/bin/sl7-settings ] && [ -f "$1" ] || return 0
+  chown root:"$(admin_group)" "$1"; chmod 664 "$1"
+}
+
+# Installs the camera tuning. Values that were changed with sl7-settings are noted at the end of the
+# installed file and are carried over into the new one; everything else follows the repository.
+install_tuning() {   # $1 = where it goes
+  local src="$D/libcamera/tuning/ov02c10.yaml" tmp; tmp=$(mktemp)
+  if [ -f "$1" ] && grep -q '^# sl7-settings: ' "$1" && python3 -I "$D/gui/sl7-settings" --keep-camera "$1" "$src" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    echo "  keeping the camera values changed with sl7-settings ($(grep -c '^# sl7-settings: ' "$tmp"))"
+  else cp "$src" "$tmp"; fi
+  install -D -m 644 "$tmp" "$1"; rm -f "$tmp"; tuning_for_gui "$1"
+}
+
 cmd_iptsd() {
   need_root iptsd
   if iptsd_needs_build; then echo "== building iptsd (a few minutes; needs the network the first time for the wrap sources) =="; as_user "$D/iptsd/build.sh"; fi
@@ -265,8 +288,7 @@ cmd_iptsd() {
   install -m 755 "$D/tools/sl7-touchpad" /usr/local/bin/sl7-touchpad
   local sf=/etc/iptsd.d/99-zz-touchpad-settings.conf
   [ -e "$sf" ] || : > "$sf"
-  local ag=root; for g in sudo wheel; do if getent group $g >/dev/null; then ag=$g; fi; done   # wheel: Fedora, Arch; sudo: Debian, Ubuntu
-  chown root:$ag "$sf"; chmod 664 "$sf"
+  chown root:"$(admin_group)" "$sf"; chmod 664 "$sf"
   install -D -m 644 "$D/configs/etc/libinput/local-overrides.quirks" /etc/libinput/local-overrides.quirks
   install -D -m 644 "$D/configs/etc/udev/rules.d/91-iptsd-keep-fuzz.rules" /etc/udev/rules.d/91-iptsd-keep-fuzz.rules
   install -D -m 644 "$D/configs/etc/systemd/system/iptsd-resume.service" /etc/systemd/system/iptsd-resume.service
@@ -285,7 +307,8 @@ cmd_iptsd() {
   if [ -n "$units" ] && grep -q 'IPTSD Virtual Touchpad' /proc/bus/input/devices; then echo "iptsd running ($units), virtual touchpad present"
     # the click weight and haptic strength the pad was told, when the configuration sets them
     journalctl -b -u 'iptsd@*' --since "-20s" --no-pager -o cat 2>/dev/null | grep -E 'ClickForce|HapticIntensity' | sed 's/^.*\] //; s/^/  /' | tail -2 || true
-    echo "  to change the click: sl7-touchpad"
+    if [ -x /usr/local/bin/sl7-settings ]; then echo "  to change the touchpad's settings: sl7-settings (Surface Laptop 7 Settings), or sl7-touchpad for the click"
+    else echo "  to change the click: sl7-touchpad; for every setting in a window: sudo $0 gui"; fi
   elif [ -n "$units" ]; then echo "iptsd running ($units) but no IPTSD Virtual Touchpad device yet; check: journalctl -b -u 'iptsd@*'"
   else echo "WARNING: no iptsd@ unit is running, the touchpad stays in the firmware's mouse mode. Check the udev helper on the touchpad's node (exit 0 expected): /usr/local/bin/iptsd-check-device /dev/hidrawN; echo \$?  then  udevadm info /dev/hidrawN | grep -E 'TAGS|SYSTEMD_WANTS'  and  journalctl -b -u 'iptsd@*'  (udevadm test does not run PROGRAM= and cannot show this)"; fi
 }
@@ -333,7 +356,7 @@ cmd_libcamera() {
     echo "== installing libcamera 0.7.2-$rel =="
     install_sl7_rpms "$R" "0.7.2-$rel" "libcamera libcamera-ipa libcamera-tools" \
       libcamera libcamera-ipa libcamera-tools libcamera-devel libcamera-gstreamer libcamera-qcam libcamera-v4l2 python3-libcamera
-    install -D -m 644 "$D/libcamera/tuning/ov02c10.yaml" /usr/share/libcamera/ipa/simple/ov02c10.yaml
+    install_tuning /usr/share/libcamera/ipa/simple/ov02c10.yaml
   else
     if [ ! -d "$D/libcamera/stage" ] || [ -n "$(find "$D/libcamera/libcamera-0.7.2-sl7.patch" "$D/libcamera/source-build.sh" -newer "$D/libcamera/stage" -print -quit)" ]; then
       as_user "$D/libcamera/source-build.sh"   # no stage yet, or the patch or the script changed since
@@ -357,7 +380,7 @@ cmd_libcamera() {
       exit 1
     fi
     local ipadir; ipadir=$(dirname "$(find /usr/share/libcamera/ipa /usr/local/share/libcamera/ipa -name uncalibrated.yaml 2>/dev/null | head -1)")
-    install -D -m 644 "$D/libcamera/tuning/ov02c10.yaml" "${ipadir:-/usr/share/libcamera/ipa/simple}/ov02c10.yaml"
+    install_tuning "${ipadir:-/usr/share/libcamera/ipa/simple}/ov02c10.yaml"
     echo "pin/hold your libcamera packages so an update does not overwrite this build"
   fi
   echo "tuning: /usr/share/libcamera/ipa/simple/ov02c10.yaml"; restart_wireplumber
@@ -415,6 +438,37 @@ sl7_lock_check() {
   else echo "  $label: NOT VERSION-LOCKED:$missing (the next update replaces the patched build; run: sudo dnf versionlock add$missing)"; fi
 }
 
+# The settings window (gui/): the touchpad's tuning, the speaker plugin's controls and the camera's
+# exposure and noise settings in one place. It runs as the user and never asks for a password: the
+# touchpad's values go to the settings file that cmd_iptsd makes writable, the speakers' files belong to
+# the user, and the camera tuning is made writable here.
+cmd_gui() {
+  need_root gui
+  if ! python3 -I -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1"); from gi.repository import Adw; assert (Adw.MAJOR_VERSION, Adw.MINOR_VERSION) >= (1, 5)' 2>/dev/null; then
+    echo "sl7-settings was NOT installed: it needs PyGObject with GTK 4 and libadwaita 1.5 or newer."
+    case $DISTRO in
+      fedora) echo "  sudo dnf install python3-gobject gtk4 libadwaita";;
+      debian) echo "  sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1";;
+      arch) echo "  sudo pacman -S python-gobject gtk4 libadwaita";;
+    esac
+    return 0
+  fi
+  echo "== installing sl7-settings to /usr/local =="
+  local S=/usr/local/share/sl7-settings id=io.github.floopflop.SL7Settings t
+  rm -rf "$S/sl7_settings"; install -d "$S/sl7_settings"
+  install -m 644 "$D"/gui/sl7_settings/*.py "$S/sl7_settings/"
+  printf '%s\n' "$D" > "$S/repository"        # where "install.sh status" is, for the Status page
+  install -D -m 755 "$D/gui/sl7-settings" /usr/local/bin/sl7-settings
+  install -D -m 644 "$D/gui/data/$id.desktop" "/usr/local/share/applications/$id.desktop"
+  install -D -m 644 "$D/gui/data/$id.svg" "/usr/local/share/icons/hicolor/scalable/apps/$id.svg"
+  if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -q -t -f /usr/local/share/icons/hicolor 2>/dev/null || true; fi
+  if command -v update-desktop-database >/dev/null; then update-desktop-database -q /usr/local/share/applications 2>/dev/null || true; fi
+  for t in /usr/share/libcamera/ipa/simple/ov02c10.yaml /usr/local/share/libcamera/ipa/simple/ov02c10.yaml; do tuning_for_gui "$t"; done
+  echo "sl7-settings installed: \"Surface Laptop 7 Settings\" among the applications, or sl7-settings in a terminal"
+  if ! grep -q 'Settings changed: applied' /usr/local/bin/iptsd 2>/dev/null; then
+    echo "  the installed touchpad daemon only applies the click settings while it runs; for the rest: sudo $0 iptsd"; fi
+}
+
 cmd_status() {
   echo "kernel $K  ($DISTRO)"
   for m in $MODULES; do
@@ -453,6 +507,10 @@ cmd_status() {
         echo "  touchpad hysteresis: LOST (a udev change event dropped it; the pointer may jitter under a resting finger). Restart iptsd: sudo systemctl restart 'iptsd@*'"; fi
       if ! grep -q ClickForce "$ib" 2>/dev/null; then echo "  touchpad click: this iptsd cannot set it (older build; run: sudo ./install.sh iptsd)"
       elif command -v sl7-touchpad >/dev/null; then echo "  touchpad click: $(sl7-touchpad show --line 2>/dev/null) (change with: sl7-touchpad)"; fi
+      if [ -x /usr/local/bin/sl7-settings ]; then
+        if grep -q 'Settings changed: applied' "$ib" 2>/dev/null; then echo "  settings window: sl7-settings (every touchpad setting applies while iptsd runs)"
+        else echo "  settings window: sl7-settings, but this iptsd only applies the click settings while it runs (run: sudo ./install.sh iptsd)"; fi
+      else echo "  settings window: not installed (optional: sudo ./install.sh gui)"; fi
     else echo "  iptsd: $ib, NOT RUNNING (touchpad in firmware mouse mode; run: sudo ./install.sh iptsd, then: journalctl -b -u 'iptsd@*')"; fi
   fi
   local lc; lc=$(rpm -q libcamera 2>/dev/null) || lc=
@@ -487,11 +545,11 @@ cmd_status() {
 }
 
 case "${1:-help}" in
-  deps) cmd_deps;; kernel) cmd_kernel;; configs) cmd_configs;; iptsd) cmd_iptsd;; libcamera) cmd_libcamera;; vte) cmd_vte;; status) cmd_status;;
+  deps) cmd_deps;; kernel) cmd_kernel;; configs) cmd_configs;; iptsd) cmd_iptsd;; libcamera) cmd_libcamera;; vte) cmd_vte;; gui) cmd_gui;; status) cmd_status;;
   audio) shift; exec "$D/audio/install.sh" "$@";;
-  all) cmd_deps; SKIP_REGEN=1 cmd_configs; cmd_kernel; cmd_iptsd; cmd_libcamera; echo
+  all) cmd_deps; SKIP_REGEN=1 cmd_configs; cmd_kernel; cmd_iptsd; cmd_libcamera; cmd_gui; echo
        if [ -n "$KERNEL_FAILED" ]; then echo "NOT DONE: the kernel modules did not build (see the DKMS warning above and /var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/make.log)."
        elif [ -n "$MOK_PENDING" ]; then echo "All done. Reboot now. Press a key when the blue MOK manager screen appears (it times out after ~10 s), then Enroll MOK, Continue, Yes, enter the password you chose, Reboot."
        else echo "All done. Reboot to activate the kernel modules and the command line."; fi; cmd_status;;
-  *) sed -n '2,11p' "$0";;
+  *) sed -n '2,12p' "$0";;
 esac

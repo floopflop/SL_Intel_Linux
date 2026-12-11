@@ -1,0 +1,586 @@
+From 562c5b5383c4e7823b917dd535b644412f37d6cd Mon Sep 17 00:00:00 2001
+From: floopflop <floop@tuta.com>
+Date: Fri, 11 Dec 2026 15:24:21 -0500
+Subject: [PATCH 20/20] settings: the configuration is applied while the daemon runs
+
+Until now a changed configuration file was read again for three settings,
+the ones that are sent to the device (ClickForce, ClickAdaptive,
+HapticIntensity). Everything else needed a restart of the daemon, which
+takes root and removes the touchpad for a second or two. A settings
+program has to be able to change the feel of the pad while a finger is on
+it: that is how the settings are judged.
+
+Now the whole configuration is taken over when a file changes:
+
+- TouchDevice::configure() holds what the constructor used to read: the
+  motion scales and the start of a gesture, the lift grace, the button
+  debounce, the conditioning of each contact. Contacts that are on the pad
+  stay where they are reported. The motion scales work on the motion of a
+  frame, and the filters of the contacts get the new parameters and keep
+  their state (ContactFilter::configure()).
+- What finds the contacts ([Contacts], and LiftGraceMs for the tracker)
+  needs another finder, and a new finder does not know the contacts of
+  the old one. It takes over once a frame has no contact.
+- HysteresisMm is the fuzz of the input device, and libinput reads it when
+  the device appears. The touch device is made again, also once a frame
+  has no contact. For libinput that is what every start of the daemon is.
+- The device is only told about the click when the click settings have
+  changed, and while frames come in the plain thresholds are not sent
+  ahead of the adaptive ones: a slider is dragged with the button held,
+  and thresholds for a moment without the held-click rule could let it go.
+
+The files are looked at before the first frame after a pause, not after
+it, so a setting that was changed while nothing touched the pad holds for
+the whole of the next touch, and what waits for an empty pad does not wait
+for the end of that touch.
+
+What decides which devices exist (Disable, the stylus and DFT sections) is
+still only read at the start.
+
+Checked: iptsd-replay prints the same for three recordings as before
+(26659, 24108 and 8848 lines). A device made with one configuration and a
+device configured to it before the first touch, or between two touches,
+emit the same events (22062). TwoFingerMotionScale changed during a scroll
+moves nothing and holds from the next frame; filter settings changed under
+a moving finger give no step backwards and none larger than the finger's.
+With the runner on a recording and the configuration file rewritten at
+chosen frames: a tuning value is applied within 128 frames and nothing
+else happens; HysteresisMm makes the device again once, 638 frames later
+at the first frame without a contact; ActivationThreshold replaces the
+finder after such a frame; a change before a pause is applied before the
+next frame is processed; a file that cannot be read changes nothing.
+---
+ etc/iptsd.conf                      |   5 +-
+ src/apps/daemon/daemon.hpp          |  26 +++++++
+ src/apps/daemon/touch.hpp           | 115 +++++++++++++++++++---------
+ src/core/generic/application.hpp    |  65 ++++++++++++++++
+ src/core/generic/config.hpp         |  25 ++++++
+ src/core/generic/contact-filter.hpp |   9 +++
+ src/core/linux/runner.hpp           | 100 +++++++++++++++++-------
+ 7 files changed, 279 insertions(+), 66 deletions(-)
+
+diff --git a/etc/iptsd.conf b/etc/iptsd.conf
+index c81f0e5..c078a0c 100644
+--- a/etc/iptsd.conf
++++ b/etc/iptsd.conf
+@@ -58,8 +58,9 @@
+ ## Haptic touchpads: the force in grams that a click with one finger takes. The firmware decides
+ ## the click; 110, 150 and 190 are the three levels of the Windows setting, values in between
+ ## blend them. Left at 0 the firmware keeps its own thresholds.
+-## This and the two settings below are read again while the daemon runs when a configuration
+-## file changes.
++## The settings of this section and of [Contacts] are read again while the daemon runs when a
++## configuration file changes, and applied: within a second during a touch, otherwise before the
++## next touch. This one and the two below are sent to the device. Disable needs a restart.
+ ##
+ # ClickForce = 0
+ 
+diff --git a/src/apps/daemon/daemon.hpp b/src/apps/daemon/daemon.hpp
+index eae21fd..98d7c73 100644
+--- a/src/apps/daemon/daemon.hpp
++++ b/src/apps/daemon/daemon.hpp
+@@ -27,6 +27,10 @@ private:
+ 	// The stylus device.
+ 	std::optional<StylusDevice> m_stylus = std::nullopt;
+ 
++	// The configuration changed in a way that needs another touch device (see
++	// TouchDevice::same_device). It is made once nothing touches the pad.
++	bool m_touch_stale = false;
++
+ public:
+ 	Daemon(const core::Config &config, const core::DeviceInfo &info)
+ 		: core::Application(config, info)
+@@ -54,6 +58,28 @@ public:
+ 			spdlog::warn("Stylus is disabled!");
+ 	}
+ 
++	void on_reconfigure(const core::Config &config) override
++	{
++		if (!m_touch.has_value())
++			return;
++
++		m_touch->configure(config);
++		m_touch_stale = !m_touch->same_device(config);
++	}
++
++	void on_pad_empty() override
++	{
++		if (!std::exchange(m_touch_stale, false) || !m_touch.has_value())
++			return;
++
++		// The old device goes first: libinput then sees one touchpad leave and one arrive,
++		// as at every start of the daemon.
++		m_touch.reset();
++		m_touch.emplace(m_config, m_info);
++
++		spdlog::info("The touch device was made again for the changed configuration");
++	}
++
+ 	void on_touch(const std::vector<contacts::Contact<f64>> &contacts) override
+ 	{
+ 		if (!m_touch.has_value())
+diff --git a/src/apps/daemon/touch.hpp b/src/apps/daemon/touch.hpp
+index 5b5aed5..071d46d 100644
+--- a/src/apps/daemon/touch.hpp
++++ b/src/apps/daemon/touch.hpp
+@@ -45,9 +45,13 @@ private:
+ private:
+ 	std::shared_ptr<UinputDevice> m_uinput = std::make_shared<UinputDevice>();
+ 
+-	// The daemon configuration.
++	// The daemon configuration. It can change while the device exists (configure()).
+ 	core::Config m_config;
+ 
++	// The configuration that the input device was made for: its resolution and its fuzz are
++	// read by libinput when the device appears and cannot be changed afterwards.
++	core::Config m_device_config;
++
+ 	// Information about the device that the daemon is reading from.
+ 	core::DeviceInfo m_info;
+ 
+@@ -215,6 +219,7 @@ private:
+ public:
+ 	TouchDevice(const core::Config &config, const core::DeviceInfo &info)
+ 		: m_config {config},
++		  m_device_config {config},
+ 		  m_info {info}
+ 	{
+ 		if (info.is_touchscreen())
+@@ -240,12 +245,66 @@ public:
+ 
+ 			m_uinput->set_propbit(INPUT_PROP_POINTER);
+ 			m_uinput->set_propbit(INPUT_PROP_BUTTONPAD);
++		} else {
++			m_uinput->set_propbit(INPUT_PROP_DIRECT);
++		}
++
++		this->configure(config);
++
++		const f64 diag = std::hypot(config.width, config.height);
++
++		// Resolution for X / Y is expected to be units/mm.
++		const i32 res_x = casts::to<i32>(std::round(MAX_X / (config.width * 10)));
++		const i32 res_y = casts::to<i32>(std::round(MAX_Y / (config.height * 10)));
++		const i32 res_d = casts::to<i32>(std::round(DIAGONAL / (diag * 10)));
++
++		/*
++		 * libinput keeps its jitter hysteresis (a small positional deadband) switched off
++		 * on a fresh touchpad device until it happens to observe a one-finger wobble, and
++		 * forgets that every time the device is recreated (i.e. every iptsd restart, so
++		 * every resume from suspend). A nonzero fuzz on the position axes makes libinput
++		 * enable the hysteresis from the first event, using the fuzz as its margin.
++		 * libinput's udev callout zeroes the kernel fuzz again, so the kernel does not
++		 * filter the data a second time. 0.25 mm matches libinput's own default margin.
++		 */
++		i32 fuzz_x = 0;
++		i32 fuzz_y = 0;
++		if (info.is_touchpad() && config.touchpad_hysteresis_mm > 0) {
++			fuzz_x = casts::to<i32>(std::round(res_x * config.touchpad_hysteresis_mm));
++			fuzz_y = casts::to<i32>(std::round(res_y * config.touchpad_hysteresis_mm));
++		}
++
++		m_uinput->set_absinfo(ABS_MT_SLOT, 0, MAX_CONTACTS, 0);
++		m_uinput->set_absinfo(ABS_MT_TRACKING_ID, 0, MAX_CONTACTS, 0);
++		m_uinput->set_absinfo(ABS_MT_POSITION_X, 0, MAX_X, res_x, fuzz_x);
++		m_uinput->set_absinfo(ABS_MT_POSITION_Y, 0, MAX_Y, res_y, fuzz_y);
++		m_uinput->set_absinfo(ABS_MT_ORIENTATION, 0, 180, 0);
++		m_uinput->set_absinfo(ABS_MT_TOUCH_MAJOR, 0, DIAGONAL, res_d);
++		m_uinput->set_absinfo(ABS_MT_TOUCH_MINOR, 0, DIAGONAL, res_d);
++		m_uinput->set_absinfo(ABS_X, 0, MAX_X, res_x, fuzz_x);
++		m_uinput->set_absinfo(ABS_Y, 0, MAX_Y, res_y, fuzz_y);
++
++		m_uinput->create();
++	}
++
++	/*!
++	 * Takes from a configuration everything that can change while the device exists, which
++	 * is everything but the device itself (see @ref same_device). Contacts that are on the
++	 * pad stay where they are reported: the motion scales work on the motion of a frame, and
++	 * the filters keep what they know.
++	 *
++	 * @param[in] config The configuration to apply.
++	 */
++	void configure(const core::Config &config)
++	{
++		const core::DeviceInfo &info = m_info;
++
++		m_config = config;
+ 
++		if (info.is_touchpad()) {
+ 			m_overshoot = config.touchpad_overshoot;
+ 			m_disable_on_palm = config.touchpad_disable_on_palm;
+ 		} else {
+-			m_uinput->set_propbit(INPUT_PROP_DIRECT);
+-
+ 			m_overshoot = config.touchscreen_overshoot;
+ 			m_disable_on_palm = config.touchscreen_disable_on_palm;
+ 		}
+@@ -285,40 +344,26 @@ public:
+ 			}
+ 		}
+ 
+-		const f64 diag = std::hypot(config.width, config.height);
+-
+-		// Resolution for X / Y is expected to be units/mm.
+-		const i32 res_x = casts::to<i32>(std::round(MAX_X / (config.width * 10)));
+-		const i32 res_y = casts::to<i32>(std::round(MAX_Y / (config.height * 10)));
+-		const i32 res_d = casts::to<i32>(std::round(DIAGONAL / (diag * 10)));
+-
+-		/*
+-		 * libinput keeps its jitter hysteresis (a small positional deadband) switched off
+-		 * on a fresh touchpad device until it happens to observe a one-finger wobble, and
+-		 * forgets that every time the device is recreated (i.e. every iptsd restart, so
+-		 * every resume from suspend). A nonzero fuzz on the position axes makes libinput
+-		 * enable the hysteresis from the first event, using the fuzz as its margin.
+-		 * libinput's udev callout zeroes the kernel fuzz again, so the kernel does not
+-		 * filter the data a second time. 0.25 mm matches libinput's own default margin.
+-		 */
+-		i32 fuzz_x = 0;
+-		i32 fuzz_y = 0;
+-		if (info.is_touchpad() && config.touchpad_hysteresis_mm > 0) {
+-			fuzz_x = casts::to<i32>(std::round(res_x * config.touchpad_hysteresis_mm));
+-			fuzz_y = casts::to<i32>(std::round(res_y * config.touchpad_hysteresis_mm));
+-		}
++		// The contacts that are on the pad keep their filters.
++		for (auto &[index, filter] : m_filters)
++			filter.configure(m_filter_config);
++	}
+ 
+-		m_uinput->set_absinfo(ABS_MT_SLOT, 0, MAX_CONTACTS, 0);
+-		m_uinput->set_absinfo(ABS_MT_TRACKING_ID, 0, MAX_CONTACTS, 0);
+-		m_uinput->set_absinfo(ABS_MT_POSITION_X, 0, MAX_X, res_x, fuzz_x);
+-		m_uinput->set_absinfo(ABS_MT_POSITION_Y, 0, MAX_Y, res_y, fuzz_y);
+-		m_uinput->set_absinfo(ABS_MT_ORIENTATION, 0, 180, 0);
+-		m_uinput->set_absinfo(ABS_MT_TOUCH_MAJOR, 0, DIAGONAL, res_d);
+-		m_uinput->set_absinfo(ABS_MT_TOUCH_MINOR, 0, DIAGONAL, res_d);
+-		m_uinput->set_absinfo(ABS_X, 0, MAX_X, res_x, fuzz_x);
+-		m_uinput->set_absinfo(ABS_Y, 0, MAX_Y, res_y, fuzz_y);
++	/*!
++	 * Whether the input device that exists is the one that a configuration asks for. If
++	 * not, the device has to be made again: the size of the pad and the fuzz (HysteresisMm)
++	 * are properties of the device.
++	 *
++	 * @param[in] config The configuration to compare with the one the device was made for.
++	 */
++	[[nodiscard]] bool same_device(const core::Config &config) const
++	{
++		const auto fuzz = [&](const core::Config &c) {
++			return m_info.is_touchpad() ? std::max(c.touchpad_hysteresis_mm, 0.0) : 0.0;
++		};
+ 
+-		m_uinput->create();
++		return config.width == m_device_config.width && config.height == m_device_config.height &&
++		       fuzz(config) == fuzz(m_device_config);
+ 	}
+ 
+ 	/*!
+diff --git a/src/core/generic/application.hpp b/src/core/generic/application.hpp
+index 20714dc..ffbd79c 100644
+--- a/src/core/generic/application.hpp
++++ b/src/core/generic/application.hpp
+@@ -118,6 +118,13 @@ protected:
+ 	std::optional<ipts::samples::Click> m_click_state = std::nullopt;
+ 	f64 m_click_last_ms = 0;
+ 
++	/*
++	 * Set when the configuration changed in a way that needs another contact finder. A new
++	 * finder does not know the contacts of the old one, so it only takes over once nothing
++	 * touches the pad.
++	 */
++	bool m_finder_stale = false;
++
+ public:
+ 	Application(const Config &config, const DeviceInfo &info)
+ 		: m_config {config},
+@@ -185,6 +192,37 @@ public:
+ 				  config.touchpad_click_adaptive);
+ 	}
+ 
++	/*!
++	 * Applies a configuration that was loaded again while the application runs.
++	 *
++	 * Most of it holds from the next frame on, for the contacts that are on the pad as well.
++	 * What cannot change under a contact waits until nothing touches the pad, which is at
++	 * once if nothing does now: how contacts are found, and whatever the application that
++	 * extends this class holds back in @ref on_reconfigure until @ref on_pad_empty.
++	 * The stylus and the DFT settings are only read at the start.
++	 *
++	 * @param[in] config The new configuration.
++	 */
++	void reconfigure(const Config &config)
++	{
++		const bool click = config.touchpad_click_force != m_config.touchpad_click_force ||
++				   config.touchpad_click_adaptive != m_config.touchpad_click_adaptive;
++
++		if (!m_config.same_contacts(config))
++			m_finder_stale = true;
++
++		m_config = config;
++
++		// Only when it changed: this sends the thresholds again.
++		if (click)
++			this->configure_click(config);
++
++		this->on_reconfigure(config);
++
++		if (m_contacts.empty())
++			this->pad_empty();
++	}
++
+ 	/*!
+ 	 * The click thresholds that have to be sent to the device, if there are any.
+ 	 * They are handed out once.
+@@ -212,6 +250,19 @@ public:
+ 	 */
+ 	virtual void on_stop() {};
+ 
++	/*!
++	 * For applying a configuration that has changed while the application runs. m_config
++	 * already is the new one.
++	 */
++	virtual void on_reconfigure(const Config & /* config */) {};
++
++	/*!
++	 * Called after every frame without a contact, and when the configuration changes while
++	 * the last frame had none: the moment for the parts of a new configuration that cannot
++	 * change under a contact.
++	 */
++	virtual void on_pad_empty() {};
++
+ protected:
+ 	/*!
+ 	 * For replacing the parsing step of the data with application
+@@ -312,6 +363,20 @@ private:
+ 
+ 		// Hand off the found contacts to the handler code.
+ 		this->on_touch(m_contacts);
++
++		if (m_contacts.empty())
++			this->pad_empty();
++	}
++
++	/*!
++	 * Nothing touches the pad: what a changed configuration left waiting is done now.
++	 */
++	void pad_empty()
++	{
++		if (std::exchange(m_finder_stale, false))
++			m_finder = contacts::Finder<f64> {m_config.contacts()};
++
++		this->on_pad_empty();
+ 	}
+ 
+ 	/*!
+diff --git a/src/core/generic/config.hpp b/src/core/generic/config.hpp
+index 0df653d..4a40ae4 100644
+--- a/src/core/generic/config.hpp
++++ b/src/core/generic/config.hpp
+@@ -183,6 +183,31 @@ public:
+ 
+ 		return config;
+ 	}
++
++	/*!
++	 * Whether another configuration makes the same contact finder as this one (see @ref contacts).
++	 */
++	[[nodiscard]] bool same_contacts(const Config &other) const
++	{
++		return this->width == other.width && this->height == other.height &&
++		       this->touchpad_lift_grace_ms == other.touchpad_lift_grace_ms &&
++		       this->contacts_neutral == other.contacts_neutral &&
++		       this->contacts_neutral_value == other.contacts_neutral_value &&
++		       this->contacts_activation_threshold == other.contacts_activation_threshold &&
++		       this->contacts_deactivation_threshold == other.contacts_deactivation_threshold &&
++		       this->contacts_size_thresh_min == other.contacts_size_thresh_min &&
++		       this->contacts_size_thresh_max == other.contacts_size_thresh_max &&
++		       this->contacts_position_thresh_min == other.contacts_position_thresh_min &&
++		       this->contacts_position_thresh_max == other.contacts_position_thresh_max &&
++		       this->contacts_orientation_thresh_min == other.contacts_orientation_thresh_min &&
++		       this->contacts_orientation_thresh_max == other.contacts_orientation_thresh_max &&
++		       this->contacts_size_min == other.contacts_size_min &&
++		       this->contacts_size_max == other.contacts_size_max &&
++		       this->contacts_aspect_min == other.contacts_aspect_min &&
++		       this->contacts_aspect_max == other.contacts_aspect_max &&
++		       this->contacts_peak_suppression_radius == other.contacts_peak_suppression_radius &&
++		       this->contacts_peak_suppression_factor == other.contacts_peak_suppression_factor;
++	}
+ };
+ 
+ } // namespace iptsd::core
+diff --git a/src/core/generic/contact-filter.hpp b/src/core/generic/contact-filter.hpp
+index d81dee6..4b9f665 100644
+--- a/src/core/generic/contact-filter.hpp
++++ b/src/core/generic/contact-filter.hpp
+@@ -94,6 +94,15 @@ private:
+ public:
+ 	ContactFilter(const ContactFilterConfig &config) : m_config {config} {};
+ 
++	/*!
++	 * Changes the parameters while the contact is on the pad. What the filter knows about
++	 * the contact stays, so the position it reports does not jump.
++	 */
++	void configure(const ContactFilterConfig &config)
++	{
++		m_config = config;
++	}
++
+ 	/*!
+ 	 * Processes one sample of the contact.
+ 	 *
+diff --git a/src/core/linux/runner.hpp b/src/core/linux/runner.hpp
+index 2cbbe40..68d0bc4 100644
+--- a/src/core/linux/runner.hpp
++++ b/src/core/linux/runner.hpp
+@@ -76,6 +76,9 @@ private:
+ 	bool m_echo_logged = false;
+ 	std::chrono::steady_clock::time_point m_last_frame {};
+ 
++	// Whether the frame that is being processed is the first one after a pause.
++	bool m_paused = false;
++
+ 	// Feature reports are a round trip to the device. The click thresholds change while the
+ 	// fingers move, so a thread of its own sends them: the frames do not have to wait.
+ 	std::mutex m_device_mutex {};
+@@ -278,9 +281,24 @@ public:
+ 		m_sender.join();
+ 	}
+ 
++	/*!
++	 * Before every frame: after a pause, look whether the configuration files have changed.
++	 * A setting that was changed while nothing touched the pad then holds for the whole of
++	 * the next touch, its first frame included, and the parts of it that cannot change
++	 * under a contact do not have to wait for the end of that touch.
++	 */
++	void before_frame()
++	{
++		const auto now = std::chrono::steady_clock::now();
++		m_paused = now - std::exchange(m_last_frame, now) > 250ms;
++
++		if (m_paused)
++			this->check_settings();
++	}
++
+ 	/*!
+ 	 * After every frame: hand new click thresholds to the sender, and about once a second
+-	 * look whether the configuration files have changed.
++	 * while frames come in look whether the configuration files have changed.
+ 	 */
+ 	void after_frame()
+ 	{
+@@ -302,14 +320,15 @@ public:
+ 			}
+ 		}
+ 
+-		// About once a second while frames come in, and at once after a pause: a setting that
+-		// was changed while nothing touched the pad holds from the first touch on.
+-		const auto now = std::chrono::steady_clock::now();
+-		const bool paused = now - std::exchange(m_last_frame, now) > 250ms;
+-
+-		if (!paused && m_frames % 128 != 0)
++		// About once a second while frames come in. After a pause it was done before the frame.
++		if (m_paused || m_frames % 128 != 0)
+ 			return;
+ 
++		this->check_settings();
++	}
++
++	void check_settings()
++	{
+ 		const i64 stamp = ConfigLoader::last_change();
+ 		if (stamp == m_config_stamp)
+ 			return;
+@@ -319,8 +338,10 @@ public:
+ 	}
+ 
+ 	/*!
+-	 * The settings that can change while the daemon runs: ClickForce, ClickAdaptive and
+-	 * HapticIntensity. Everything else in the configuration needs a restart.
++	 * The configuration files have changed: they are read again and applied while the daemon
++	 * runs. That covers the tuning of the touchpad and of the contact detection, and what is
++	 * sent to the device (ClickForce, ClickAdaptive, HapticIntensity). What decides which
++	 * devices exist (Disable, the stylus and DFT sections) still needs a restart.
+ 	 */
+ 	void reload_settings()
+ 	{
+@@ -331,30 +352,50 @@ public:
+ 			const bool was_set = m_config.touchpad_click_force > 0;
+ 			const bool had_intensity = m_config.touchpad_haptic_intensity >= 0;
+ 
+-			m_config.touchpad_click_force = fresh.touchpad_click_force;
+-			m_config.touchpad_click_adaptive = fresh.touchpad_click_adaptive;
+-			m_config.touchpad_haptic_intensity = fresh.touchpad_haptic_intensity;
+-
+-			m_application->configure_click(m_config);
++			const bool click = fresh.touchpad_click_force != m_config.touchpad_click_force ||
++					   fresh.touchpad_click_adaptive != m_config.touchpad_click_adaptive;
++			const bool intensity =
++				fresh.touchpad_haptic_intensity != m_config.touchpad_haptic_intensity;
++
++			m_config = fresh;
++			m_application->reconfigure(m_config);
++
++			// "Settings changed: applied" is what sl7-settings looks for in this program.
++			spdlog::info("Settings changed: applied{}{}", click ? " (click)" : "",
++				     intensity ? " (feedback)" : "");
++
++			/*
++			 * The device is only told when what it is told has changed. Any other setting
++			 * can change during a click that is held (somebody drags a slider), and the plain
++			 * thresholds from here would let go of that click before the application has
++			 * sent the ones for what is on the pad.
++			 */
++			if (click) {
++				// Switched off: back to what the firmware uses when it is left alone.
++				if (was_set && m_config.touchpad_click_force <= 0) {
++					this->apply_click_force(150, true);
++					spdlog::info("ClickForce is not set anymore: 150 g, the default of the firmware");
++				} else if (m_paused || !m_config.touchpad_click_adaptive) {
++					this->apply_click_force();
++				} else {
++					// Frames are coming in: the application sends the adaptive
++					// thresholds for what is on the pad with the next one.
++					spdlog::info("ClickForce: {} g, adaptive", m_config.touchpad_click_force);
++				}
+ 
+-			// Switched off: back to what the firmware uses when it is left alone.
+-			if (was_set && m_config.touchpad_click_force <= 0) {
+-				this->apply_click_force(150, true);
+-				spdlog::info("ClickForce is not set anymore: 150 g, the default of the firmware");
+-			} else {
+-				this->apply_click_force();
++				m_echo_logged = false;
++				m_frames = 0;
+ 			}
+ 
+-			if (had_intensity && m_config.touchpad_haptic_intensity < 0) {
+-				m_config.touchpad_haptic_intensity = 50;
+-				this->apply_haptic_intensity();
+-				m_config.touchpad_haptic_intensity = -1;
+-			} else {
+-				this->apply_haptic_intensity();
++			if (intensity) {
++				if (had_intensity && m_config.touchpad_haptic_intensity < 0) {
++					m_config.touchpad_haptic_intensity = 50;
++					this->apply_haptic_intensity();
++					m_config.touchpad_haptic_intensity = -1;
++				} else {
++					this->apply_haptic_intensity();
++				}
+ 			}
+-
+-			m_echo_logged = false;
+-			m_frames = 0;
+ 		} catch (const std::exception &e) {
+ 			spdlog::warn("The changed configuration was not applied: {}", e.what());
+ 		}
+@@ -434,6 +475,7 @@ public:
+ 				const gsl::span<u8> data {m_buffer.data(), size};
+ 
+ 				if (m_ipts.is_touch_data(m_buffer)) {
++					this->before_frame();
+ 					m_application->process(data);
+ 					this->after_frame();
+ 				} else if (m_ipts.is_button_data(m_buffer)) {
+-- 
+2.56.1
+
