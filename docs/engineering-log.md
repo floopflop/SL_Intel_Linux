@@ -1207,3 +1207,187 @@ through the next stage's logic, not on the raw trace.
 Result: installed with `sudo ./install.sh iptsd` on Dec 4 at 23:17 (no rebuild; the installed binaries are
 identical to the build tree and the configuration to the repository's) and in daily use since, across the update
 to kernel 7.3.8. User, Dec 9: "everything feels great".
+
+## 2026-12-09 to 10: thin, tinny speakers; Microsoft's tuning found in the driver pack and run in PipeWire
+
+Complaint: the speakers work but sound thin and tinny next to other premium laptops.
+What the stock path is (read from the running system, nothing changed): one RT1320 stereo smart amplifier
+on SoundWire link 0 drives both speakers; the "second amp" in ACPI is the same chip under a second class id.
+The amplifier runs without the DSP firmware and tuning it gets on Windows (`rt1320-sdw` asks for
+`realtek/rt1320/rt1320_<vendor>_<product>_<sku>.dat` and `rt1320_RAE_*.dat`; linux-firmware has neither).
+The SOF function topology `sof-sdca-1amp-id2` puts three things on the speaker path: a 2nd-order 100 Hz
+high-pass, a pass-through FIR and an enabled compressor with threshold -30 dB, knee 20 dB, ratio 10:1 and
++13.7 dB make-up (10.7 dB from the curve's own rule plus 3 dB post gain, read from `master_linear_gain` in
+the blob). So a quiet signal is amplified by 13.7 dB and a full-scale one comes out at -4.1 dBFS: the stock
+path never puts more than that on the amplifier. PipeWire did the volume in software in front of it; the
+speaker sink stood at 16% (-47 dB), so in practice the user listened to an uncorrected speaker with a
+100 Hz high-pass. UCM (`Intel/sof-hda-dsp/dsp.conf`) only switches the compressor on in its BootSequence
+and can load other blobs per product from `blobs/sof/user_configs/<vendor>/<product>.conf`; not used here.
+
+Where the manufacturer's tuning is: a Windows VM would not help (the audio drivers need the physical
+amplifier), and is not needed. Microsoft publishes the drivers as one MSI, Download Center id 108014
+(id 106120 is the Snapdragon model): `SurfaceLaptop7withIntel_Win11_26100_26.114.42377.0.msi`, 0.9 GB. 7z
+extracts its streams; the two cabinets hold 782 files under MSI keys, and the names come from the File,
+Component and Directory tables (string pool plus column-major tables; `audio/fetch-tuning.py` decodes just
+that). Audio parts: Intel SST and SoundWire drivers, Realtek SDCA (`RtkSdcaXuSRF`, with `RTKDAT_*.dat`),
+Dolby DAX3 (`dax3extrtk`, one XML per subsystem, among them `SOUNDWIRE_MAN_025D_FUNC_1320_SUBSYS_307210EC`)
+and Microsoft's own `apoextension/SurfaceAPO_3072.json` and `_3074.json`. This machine's audio controller
+has PCI subsystem 10ec:3072, so 3072 is the 13.8" and 3074 presumably the 15" (same dynamics, a different
+correction EQ). The Realtek `.dat` files carry no recognisable header (not the `0x0a1c5679` / "AFX"
+container the Linux driver loads), so no amplifier firmware comes out of the pack. Dolby's XML was only
+skimmed: in its first profile the speaker optimizer and bass enhancer are off. Not analysed further.
+
+The JSON is readable. `R/EFX` (endpoint effect, 48 kHz) is a chain: VolumeControl, MainEQ, VolumeDepLS,
+VolumeDepPN, VolumeDepHS, VolumeDepMBDRC4, Crystal1, Crystal2, OutputLimiter; `R/MFX/<mode>` holds one EQ
+per stream category. Biquads are `[b0 b1 b2 a1 a2]` with the denominator `1 + a1 z^-1 + a2 z^-2` (the other
+sign would be unstable). Channel layout is my reading: stages times channels with the channel innermost.
+Evidence: in every bank the coefficients come in pairs that are identical except in three MainEQ stages and
+one mode-EQ stage, and the channel-major reading would give one channel two high-passes and the other none.
+What the numbers say, 13.8":
+- static EQ, per speaker: about -5 dB from 400 Hz to 1.25 kHz, a notch of -11 dB at 5 kHz, the right
+  speaker 3 dB lower around 540 Hz and different above 5 kHz; high-passes at 75 Hz (endpoint) and 50 Hz (mode);
+- volume-dependent sets, one per 2.5 dB (2.75 dB) of volume: a low shelf from 0 dB at full volume to +20 dB
+  below 100 Hz at -20 dB and lower, a notch at 60 Hz growing to -20 dB with it, a high shelf growing to
+  +10 dB. The shelf gain is the attenuation plus 1 dB: the bass stays where it is at full volume while
+  everything else is turned down;
+- 4 bands split at 120, 800 and 6750 Hz: thresholds -8/-6/-6/-7 dB, ratios 2/1.7/1.5/1.5, pre-gain
+  +4/+5/+1/+1 dB at full volume falling to +2/+3/0/0, attack 10/10/1/1 ms, hold and release 100 ms;
+- "Crystal": seven narrow-band limiters, centre / width / limit: 135/130 Hz at -6 dBFS, 310/190 at -18,
+  440/180 at -26, 540/170 and 620/170 at -28, 700/170 and 800/170 at -26;
+- output limiter at -0.5 dBFS with 10 ms look-ahead.
+The volume is the first block, so the compressor and limiters work on the level actually sent to the
+amplifier and are idle at normal listening volume. That is the reason the sink volume has to reach the
+processing instead of being applied before or after it.
+
+Implementation (`audio/`): `gen-tuning.py` writes Microsoft's numbers into a header; `sl7_speaker.c` is a
+LADSPA plugin, about 500 lines, compiled with that header. Considered and dropped: a graph of PipeWire's
+builtin filters (no compressor; a level-dependent chain from primitive nodes would be large and untestable
+outside PipeWire) and LSP plugins (need two packages and still have neither the volume-keyed sets nor the
+narrow-band limiters). Ours, not Microsoft's: the crossover (Linkwitz-Riley 4th order, all-pass aligned so
+the bands sum flat; the JSON has only the frequencies), peak detectors with hold and exponential release,
+the narrow-band limiter as `x - (1 - g) * bandpass(x)` in series, a sliding-minimum look-ahead limiter with
+a hard clamp behind it, and blending between neighbouring volume sets instead of switching (both sets are
+stable and the stable region is convex, so the blend is). Set k is reached at the volume where Microsoft
+first uses it, so the lift is never below theirs and at most one step above within a step.
+
+PipeWire and WirePlumber, found by reading the installed files and trying against a null sink:
+- filter-chain's `capture.volumes` hands the sink's channel volumes to control ports and stops applying
+  them to the signal (`softVolumes` stays 1.0). One entry per channel; with a single entry the last channel
+  wins. Mute is still applied by the stream. Hence `Volume L` and `Volume R`; the tables follow the louder.
+- an absolute LADSPA path needs the `.so`; a relative name gets it appended and is searched in /usr/lib64.
+- WirePlumber 0.5.19 ships `node/software-dsp.lua` (not in the default profile: `node.software-dsp =
+  required`): `node.software-dsp.rules` with `create-filter { filter-path, hide-parent }` loads the
+  filter-chain when the matching node appears and takes the raw node away from every client. The file
+  named by `filter-path` must begin with `{`; comment lines before it make WirePlumber report "Unable to
+  load filter graph" and still hide the raw sink.
+- WirePlumber saves the volume of a virtual sink under `Audio/Sink:media.name:<media.name>`, not under the
+  node name. My first seed used the node name and the new sink came up at 100% (harmless then: the raw sink
+  was still at 16%).
+- the newer `node.filter-graph.rules` (a graph inside the sink's own converter) was not used: whether the
+  volume reaches such a graph could not be established from the installed files.
+
+Levels and safety, in the order they were decided:
+- The DSP compressor has to be off (it would pump on the lifted bass) and with it goes its 13.7 dB of
+  make-up. The DSP speaker volume is set 4 dB down (`Post Mixer Speaker Playback Volume` 43; 45 is 0 dB,
+  2 dB a step): the plugin's ceiling of -0.5 dBFS then arrives at -4.5 dBFS, under the stock path's
+  -4.1 dBFS. The amplifier has no protection firmware here, so this is the one number not to raise blind.
+- The DSP's 100 Hz high-pass stays for the same reason. Cascading Microsoft's 50 and 75 Hz high-passes on
+  top would lose more of 60 to 100 Hz than Windows does, so the plugin skips them while `DSP highpass` is 1
+  and uses one 35 Hz high-pass for the sub-bass slope. Against Windows that is about 3 dB less at 63 to
+  80 Hz and 1.8 dB less at 100 Hz.
+- `Bass limit` and `Treble limit` are 15: the lift follows the volume 15 dB down (about +15 dB of bass,
+  +6.5 dB of treble) instead of Microsoft's 20, until the speakers have been measured.
+- The raw speaker sink is kept at 0.064 (WirePlumber's default for a new route, so a lost state changes
+  nothing) and the plugin's `Output gain` of 23.88 dB undoes it in floating point. First version had the
+  raw sink at 1.0; writing the troubleshooting entry showed what that meant if the plugin ever failed to
+  load: full-level unprocessed sound from a sink no application can see or turn down. Now that case is quiet.
+- A user unit, `sl7-speaker-mixer.service`, sets the two mixer values at each login: `alsactl` re-runs
+  UCM's BootSequence (compressor on) whenever the card's control list changes with a kernel or firmware
+  update, and its daemon had not yet written the new values to `asound.state` minutes after the change.
+
+Verification, all without sound from the speakers:
+- `tests/check.py`, 50 checks on the compiled plugin against a reference computed from the JSON: response
+  of the whole chain, both channels, nine volume and trim combinations, worst deviation 0.022 dB; each
+  compressor band on its static curve within 0.03 dB; each narrow-band limiter holds its band at or under
+  its limit (0.02 to 0.35 dB under; the neighbours overlap) and within 0.21 dB of the series-chain reference;
+  ceiling exactly -0.5 dBFS under four two-minute hostile runs (full-scale squares, 4x over-range, NaN and
+  infinity injected, volume jumps, in-place buffers, random block sizes). Cost: 0.8% of one core.
+- in PipeWire: a private filter-chain process feeding a null sink, tones recorded from its monitor at 30%
+  volume: 100 Hz, 1 kHz, 8 kHz on both channels equal the reference to 0.00 dB; repeated with the null sink
+  at 0.064 and the output gain, same numbers, and a full-scale tone at 100% volume matches the offline
+  harness (-5.76 dBFS) while the link carries +21 dBFS in between.
+- deployed: digital silence played to the default output runs application, `sl7_speaker`,
+  `sl7_speaker_out`, hidden raw sink, and `pcm2p` goes RUNNING at S32_LE 48 kHz; it closes again when idle.
+  `./audio/install.sh remove` and a reinstall were both run.
+Mistakes on the way: the first test harness returned its instance by value while the plugin held pointers
+into it (controls read from dead stack; the first "pass" was meaningless); the compressor blob was first
+decoded 20 bytes early (the blob has a size word and four reserved words before the parameters).
+
+Open: nobody has listened to it yet at the time of writing, and nothing has been measured acoustically.
+A USB microphone sweep should settle the channel order, how much bass lift is clean (then `Bass limit` 60)
+and whether the DSP high-pass can go lower. The Dolby layer is unread. The 15" is untested: its file
+parses and differs only in the correction EQ, but `audio/install.sh` has not run there.
+State: installed for this user on the 13.8" (output "Surface Laptop Speakers" at 35%).
+
+## 2026-12-10 evening: the speakers measured with a microphone
+
+Setup: Audio-Technica AT2020USB+ (USB, 16 bit, 48 kHz, capture gain at 0 dB), one position in front of the
+laptop, uncalibrated, an ordinary room (floor -57 dBFS broadband, mostly below 100 Hz). Plugging the
+microphone in made its headphone jack the default output, as any USB audio device does; the measurement
+plays to `sl7_speaker` by name. `audio/measure.py` plays stepped tone bursts (0.16 to 0.4 s, raised-cosine
+edges) after a sync burst and analyses each by projection on the fundamental and harmonics 2 to 5 over
+whole cycles; harmonics 6 to 40 together are the "buzz" figure. Stepped tones instead of a sweep: the
+questions were about distortion at known levels as much as response, and no FFT is needed. The raw path is
+the plugin with `Enable` 0 (volume only), so "amplifier level" below is tone level plus sink volume minus
+the 4 dB DSP trim, before the DSP's 100 Hz high-pass. The tool restores volume and `Enable` in a `finally`.
+Pitfall: `pw-record` with `node.dont-fallback` is dropped by WirePlumber 0.5.19 ("defined target not
+found") after a few milliseconds; without it the named target works.
+
+Raw response, 72 tones per side at -22 dBFS amplifier level, third-octave bands, both sides averaged,
+relative to 500 Hz to 2 kHz: 100 Hz -33 dB, 125 -30, 160 -25, 200 -23, 250 -18, 315 -15, 400 -6.5; flat
+within 2.5 dB from 500 Hz to 3.15 kHz; 4 to 6.3 kHz +6 to +7; 10 kHz -7, 16 kHz -14. That is the complaint
+in numbers: nothing below 400 Hz and a peak at 5 kHz.
+Processed at the user's 35% (-27.4 dB), same tones 6 dB hotter: 100 Hz -16, 125 -11, 160 -6, 200 -5,
+250 to 400 within 4, 500 Hz to 5 kHz within 3, 6.3 to 12.5 kHz 0 to +4, 16 kHz -3. Spread from 160 Hz to
+12.5 kHz: 31 dB raw, 10 dB processed. Processed minus raw against the filter model: within about 1 dB from
+160 Hz to 8 kHz on both sides (a constant +0.4 dB or so); larger differences only below 140 Hz, where the
+tones are at the room's noise, and above 9 kHz, where single-position comb effects move between runs.
+
+Channel order, the open point of the tuning's layout: the two speakers differ in the way Microsoft's two
+channels do. The left speaker has an 8 dB dip at 2.4 to 2.6 kHz and only channel 0 has a +3.5 dB filter at
+2.5 kHz; the left's 5 kHz peak is stronger and lower in frequency (5.35 against 5.66 kHz) and channel 0's
+cut is deeper and lower (-8 dB at 4.9 kHz against -6 dB at 5.2 kHz); the right is 4 to 6 dB hotter at
+635 to 713 Hz and only channel 1 has the -3 dB at 541 Hz; the right is 11 to 17 dB weaker at 10 to
+12.7 kHz and channel 1 has the larger treble boost. Channel 0 is the left speaker, as assumed.
+
+Distortion against level on the raw path, both speakers, 0.3 s bursts:
+
+| amplifier level | 100 Hz | 126 Hz | 159 Hz | 200 Hz | 252 Hz | 318 Hz |
+|---|---|---|---|---|---|---|
+| -12 dBFS | 2.0% | 1.0% | 2.0% | 1.9% | 2.0% | 1.5% |
+| -9 dBFS | 1.8% | 2.4% | 3.1% | 3.1% | 2.7% | 2.1% |
+| -6 dBFS | 2.7% | 3.5% | 7.2% | 5.4% | 3.2% | 2.0% |
+
+Buzz at most 1.1%; the fundamental follows the drive within 0.2 dB from -12 to -6 dBFS, so nothing is
+running out of travel. -6 dBFS is 1.5 dB under the most this setup can send (-4.5 dBFS). Lower levels read
+the same or are limited by room noise. 440, 540 and 700 Hz were taken to -18 dBFS only, 8 to 10 dB over
+Microsoft's narrow-band limits there: 0.4 to 0.8%. So harmonic distortion at this position does not
+explain those limits; they may guard something a microphone in front does not hear (the chassis, the
+palm rest) or assume a hotter amplifier than Linux runs. The plugin keeps them.
+Below 160 Hz at equal amplifier level (-14 dBFS after the high-pass, tones pre-boosted to cancel it):
+159 Hz -58.2, 126 -61.1, 100 -65.1, 80 -68.9, 63 -73.1 dBFS at the microphone, 12 dB per octave, clean. At
+100 Hz the speakers give about 31 dB less than at 500 Hz for the same drive.
+
+Decisions:
+- `Bass limit` 60 (was 15): Microsoft's full low shelf. Against 15 it adds 3.4 dB at 100 Hz and 2.6 dB at
+  125 Hz at this volume and takes off half a dB between 250 and 400 Hz.
+- `Treble limit` stays 15. The processed treble measured 0 to +4 dB over the midrange with it; the full
+  shelf would add 2.4 dB at 8 kHz and 3.5 dB at 12.5 kHz. The microphone is not calibrated up there and the
+  complaint was tinny sound, so the brighter setting is left to taste.
+- The DSP's 100 Hz high-pass stays. Matching Windows would gain 2 to 3 dB between 50 and 100 Hz, in a
+  region that ends up about 22 dB (80 Hz) to 40 dB (63 Hz) under the midrange even with the full lift;
+  Microsoft's own 60 Hz notch takes most of it out again.
+Not done: a second microphone position, anything above -18 dBFS in the midrange, the 15". Captures and
+plans are in `captures/audio-20261210/` (not in the repository).
+Result: user, Dec 10, after listening with the full bass lift: "Sounds better. I think we're at the limit of
+the hardware."

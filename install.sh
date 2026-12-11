@@ -7,6 +7,7 @@
 #   sudo ./install.sh libcamera  patched libcamera 0.7.2 + OV02C10 tuning (Fedora RPM rebuild, or from source)
 #   sudo ./install.sh vte        optional, Fedora: VTE rebuilt so touchpad scrolling in Ptyxis/Console TUI programs is sane
 #   sudo ./install.sh deps       install build dependencies (Fedora; prints the list elsewhere)
+#        ./install.sh audio      optional, as your own user (no sudo): Microsoft's speaker tuning run by PipeWire (audio/install.sh)
 #        ./install.sh status     what is installed and active (no root needed)
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
@@ -397,13 +398,17 @@ cmd_status() {
     esac
     sl7_lock_check vte vte291 vte291-gtk4 vte-profile
   fi
+  # the speaker processing lives in the user's PipeWire session, which root cannot see
+  if [ "$(id -u)" = 0 ]; then echo "  audio: per user; run ./install.sh status without sudo to see the speaker processing"
+  else "$D/audio/install.sh" status 2>/dev/null | sed 's/^/  /' || true; fi
 }
 
 case "${1:-help}" in
   deps) cmd_deps;; kernel) cmd_kernel;; configs) cmd_configs;; iptsd) cmd_iptsd;; libcamera) cmd_libcamera;; vte) cmd_vte;; status) cmd_status;;
+  audio) shift; exec "$D/audio/install.sh" "$@";;
   all) cmd_deps; SKIP_REGEN=1 cmd_configs; cmd_kernel; cmd_iptsd; cmd_libcamera; echo
        if [ -n "$KERNEL_FAILED" ]; then echo "NOT DONE: the kernel modules did not build (see the DKMS warning above and /var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/make.log)."
        elif [ -n "$MOK_PENDING" ]; then echo "All done. Reboot now. Press a key when the blue MOK manager screen appears (it times out after ~10 s), then Enroll MOK, Continue, Yes, enter the password you chose, Reboot."
        else echo "All done. Reboot to activate the kernel modules and the command line."; fi; cmd_status;;
-  *) sed -n '2,10p' "$0";;
+  *) sed -n '2,11p' "$0";;
 esac

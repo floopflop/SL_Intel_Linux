@@ -12,6 +12,7 @@ distribution with 7.2 or newer. One command installs everything:
 git clone https://github.com/floopflop/SL_Intel_Linux.git && cd SL_Intel_Linux
 sudo ./install.sh all          # then reboot
 ./install.sh status            # afterwards: everything should say patched / active / present
+./install.sh audio             # optional, without sudo: Microsoft's speaker tuning (downloads 0.9 GB once)
 ```
 
 Before you start:
@@ -38,6 +39,7 @@ Before you start:
 |---|---|---|---|
 | Battery, AC, fan, keyboard, light sensor | Not present: upstream's MSHW0551 node group is for the Snapdragon model, where they are not SAM devices | Intel node group with battery/AC, performance profile with fan, SAM keyboard and sensors | `surface_aggregator_registry` module |
 | Speakers | No sound: the BIOS declares a second RT1320 amplifier that never attaches, and the SoundWire card setup waits for it forever | Skip peripherals that have not enumerated after 1.5 s, renumber the real amp for UCM | `snd-soc-sdw-utils` module |
+| Speaker sound (optional) | Thin and tinny: Windows runs Microsoft's speaker processing (correction EQ, bass and treble lift that grows as the volume drops, 4-band compressor, resonance limiters); Linux has a 100 Hz high-pass and a generic 10:1 compressor | The same chain with Microsoft's own numbers, read from the Surface driver pack, as a PipeWire sink in front of the speakers | `audio/`, per user: `./install.sh audio` |
 | Webcam frame rate | 18.8 fps and a wrong pixel rate: the sensor runs from a 12 MHz clock, the driver only knows 19.2 MHz | Accept 12 MHz and scale both PLL multipliers (400 to 640) | `ov02c10` module |
 | Webcam trails | Flickering horizontal line fragments behind moving objects: IPU7 capture DMA does not snoop the CPU caches and the driver flushes buffers only once | Flush each buffer before it is queued and when it is dequeued | `intel-ipu7-isys` module |
 | Webcam picture | Flat, uncalibrated software ISP: vignetting, poor white balance, slow and bright exposure, noise, mains flicker bands | Lens shading from the module EEPROM, shading-aware AWB, fast exposure control with frame-length extension, anti-banding, spatial + temporal denoise, YUYV output for V4L2 apps | `libcamera/` patch + tuning |
@@ -122,6 +124,36 @@ it over the system libcamera (pin the package afterwards). GNOME Camera, Firefox
 clients use the camera directly; V4L2-only applications (Zoom) need `pipewire-v4l2`:
 `tools/zoom-camera.sh` launches Zoom through it.
 
+**Speaker sound (optional, per user).** On Windows the speakers run through Microsoft's "Surface APO".
+Its tuning is a readable JSON file per model in the Surface driver pack (`SurfaceAPO_3072.json` for the
+13.8", `3074` for the 15"; the number is the audio controller's PCI subsystem id). `audio/fetch-tuning.py`
+downloads the pack from Microsoft into `~/.cache/sl7-driverpack` and pulls the file out;
+`audio/gen-tuning.py` turns it into a C header; `audio/sl7_speaker.c` is a small LADSPA plugin that runs
+the chain with those numbers: volume, correction EQ per speaker, a low shelf and a high shelf that grow as
+the volume drops (up to +20 dB below 100 Hz and +10 dB in the top octave) with a 60 Hz notch, a 4-band
+compressor, seven narrow-band limiters between 135 and 800 Hz and a look-ahead limiter at -0.5 dBFS.
+`audio/tests/check.py` drives the compiled plugin offline and compares it with the JSON (response within
+0.15 dB at every volume step, each limiter at its limit, nothing above the ceiling under hostile input);
+`audio/install.sh` refuses to install a plugin that fails. WirePlumber's software-DSP hook loads the
+plugin as the sink "Surface Laptop Speakers" whenever the built-in speaker sink exists and hides the raw
+sink from applications; the sink's volume is handed to the plugin instead of being applied by PipeWire,
+because the chain depends on it. The raw sink itself stays at a low fixed volume (0.064, WirePlumber's
+default for a new device) and the plugin's `Output gain` undoes that exactly, in floating point: if the
+plugin is ever missing, what reaches the speakers directly is quiet instead of full level. On the sound
+card the generic compressor is switched off and the DSP's
+speaker volume lowered by 4 dB, which keeps the highest level the amplifier can see where the stock path
+had it (about -4 dBFS): the amplifier runs without the protection firmware it has on Windows. The DSP's
+100 Hz high-pass stays, so Microsoft's two high-passes (50 and 75 Hz) are replaced by one at 35 Hz.
+Measured on the 13.8" with a USB microphone (`audio/measure.py`, stepped tones; log of 2026-12-10): the
+raw speakers are 23 dB down at 200 Hz and 7 dB up at 5 kHz against the midrange, the processed sound stays
+within about 10 dB from 160 Hz to 12.5 kHz, the change matches the filter model within 1 dB, the bass is
+clean (2 to 7% distortion, no buzz) at the highest level this setup can send, and below 160 Hz the
+speakers fall by 12 dB per octave, so a lower DSP high-pass would add nothing audible. The bass lift
+therefore follows Microsoft's tables all the way; the treble lift stops 15 dB down, where it measured
+level with the midrange (`Bass limit`, `Treble limit` below). Microsoft's files are not in this repository and the header generated from them
+must not be committed. Headphones, HDMI and Bluetooth are untouched. `./audio/install.sh remove` goes
+back to the stock path.
+
 **Terminal scrolling (optional).** GTK4 delivers touchpad scrolling in pixels and wheel scrolling in
 notches; VTE's GTK4 build hands the deltas to mouse-capturing programs unconverted, so each pixel of
 finger travel is one wheel click (and, on the alternate screen, `ceil(rows/10)` fake arrow keys). Plain
@@ -153,6 +185,17 @@ whose signal has dropped this far is leaving and does not move the pointer), `Co
 only a lift faster than this keeps its momentum; lower it if flicks stop dead, raise it if the
 pointer or a scroll drifts on after you stop). The file explains each with the measurement behind
 it. Restart with `sudo systemctl restart 'iptsd@*'`.
+
+`~/.config/sl7-audio/speaker-graph.conf`, the `control` block of the speaker plugin: `Enable` (0 passes
+the sound through with only the volume applied, to compare), `Bass limit` and `Treble limit` (60 and 15:
+how many dB below full volume the bass and treble lift keep following the volume; 60 is all of
+Microsoft's lift, 0 none; raise `Treble limit` for a brighter sound at low volume), `DSP highpass` (1 while the sound card's DSP keeps its 100 Hz high-pass) and `Stages`
+(bit mask: 1 EQ, 2 shelves, 4 compressor, 8 narrow-band limiters, 16 limiter). `Trim` (-4: the
+attenuation applied after the plugin by the DSP volume) and `Output gain` (the inverse of the raw sink's
+fixed volume) must match what the installer set up; leave them to it. `./audio/install.sh set Enable 0`
+changes a control on the running filter until the next login; edit the file and run
+`systemctl --user restart wireplumber` to keep a change. The level the amplifier can see is set in
+`audio/install.sh` (`DSP_VOLUME_STEP`); read the comment there before raising it.
 
 `/usr/share/libcamera/ipa/simple/ov02c10.yaml`, section `Agc`: `exposureValue` (brightness in
 stops, -0.5), `flickerPeriod` (8333 us for 60 Hz mains, 10000 for 50 Hz, 0 off), `longExposureGain`
@@ -233,6 +276,17 @@ rebuilt the modules and the version lock kept libcamera).
   the part of it the SoC spent in its deep idle state (`s0ix`), the battery, the wake interrupt
   (`irq`) and the wakeup sources and ACPI GPEs that fired meanwhile (`fired`); `pre` has the battery,
   the number of Thunderbolt devices (`tb`) and the network interfaces with their drivers (`net`).
+- **Speakers thin and quiet with dead volume keys, squashed, or the "Surface Laptop Speakers" device
+  is gone** (only with `./install.sh audio`): `./install.sh status` (without sudo) says which. A
+  missing sink means the plugin did not load, typically after a PipeWire or WirePlumber upgrade: the
+  raw speaker sink, which applications cannot see, then plays unprocessed at its fixed low volume.
+  `journalctl --user -b -u wireplumber | grep -i -e filter -e ladspa -e dsp` has the reason,
+  `./audio/install.sh` rebuilds and reinstalls, `./audio/install.sh remove` goes back to the stock
+  path. A warning that the DSP's compressor is on again means ALSA re-initialised the sound card
+  (kernel or firmware update); the login unit `sl7-speaker-mixer.service` normally undoes that,
+  `./audio/install.sh` does it by hand. The processing exists per user: another account, or the
+  login screen, gets the plain speaker path, quieter than before because the compressor's make-up
+  gain is off.
 
 ## Diagnostics
 
@@ -259,7 +313,9 @@ entry); `uninstall.sh` removes the hook that writes it and leaves the log.
 GPL-2.0-or-later (see `LICENSE`). The kernel patches in `kernel/` are derived from the Linux kernel
 and are GPL-2.0-only like the files they modify; the iptsd patches follow iptsd (GPL-2.0-or-later);
 `libcamera/libcamera-0.7.2-sl7.patch` modifies libcamera and is LGPL-2.1-or-later like libcamera
-itself. Copyright (C) 2026 the contributors to this repository.
+itself. `audio/` is ours (GPL-2.0-or-later); the speaker tuning it uses is Microsoft's, is downloaded
+from Microsoft by `audio/fetch-tuning.py` and is not redistributed here.
+Copyright (C) 2026 the contributors to this repository.
 
 ## Details
 
