@@ -5,6 +5,7 @@ Run as root, in a terminal you can see while using the touchpad:
 
     sudo tools/capture-feel.py        # about three and a half minutes; each gesture is prompted
     sudo tools/capture-feel.py palm   # about three minutes: thumbs and palms (engineering log, 2026-12-11)
+    sudo tools/capture-feel.py flick  # about a minute and a half: quick two- and three-finger flicks
 
 It only listens. tools/capture2.sh uses iptsd-dump, which switches the touchpad back to its
 single-touch mode when it stops (Runner::run), after which the running iptsd receives nothing until
@@ -83,7 +84,18 @@ PHASES = [
 ]
 
 
-SETS = {"feel": PHASES, "palm": PALM_PHASES}
+# The flick session: flicks as they come and flicks done with care, to see what differs. With libinput-utils
+# installed, what libinput makes of them is recorded too (flick-<time>.libinput.txt, the touchpad only).
+FLICK_PHASES = [
+    ("rest", "Hands OFF the touchpad.", 3),
+    ("two-natural", "TWO fingers: quick scroll flicks up and down, the way you do them without thinking. Sloppy ones included.", 14),
+    ("two-careful", "TWO fingers: the same flicks with care: both fingers down first, then move, lift together.", 12),
+    ("three-natural", "THREE fingers: quick swipes left, right and up, the way you do them without thinking.", 16),
+    ("three-careful", "THREE fingers: the same swipes with care: all three down first, then move, lift together.", 14),
+    ("slow-starts", "Slow starts: two fingers resting, then scroll very slowly; then the same with three fingers. Repeat.", 14),
+]
+
+SETS = {"feel": PHASES, "palm": PALM_PHASES, "flick": FLICK_PHASES}
 
 
 def parse_reports(desc):
@@ -348,6 +360,24 @@ def main():
         print("  input %d = %s (%s)" % (k, d["name"], d["path"]))
     print("output: %s.*" % base)
 
+    # what libinput makes of the virtual touchpad's events, when its debug tool is there (libinput-utils)
+    li = None
+    if session == "flick":
+        vt = next((d["path"] for d in ev_names.values() if d["name"].startswith("IPTSD Virtual Touchpad")), None)
+        try:
+            import subprocess
+            li = subprocess.Popen(["libinput", "debug-events", "--device", vt], stdout=open(base + ".libinput.txt", "w"),
+                                  stderr=subprocess.STDOUT)
+            time.sleep(0.3)
+            if li.poll() is not None:
+                li = None
+        except OSError:
+            li = None
+        print("libinput's view: " + ("recorded too" if li else "not recorded (sudo dnf install libinput-utils adds it)"))
+        if li is None:
+            try: os.remove(base + ".libinput.txt")
+            except OSError: pass
+
     interrupted = False
     phases = []
     try:
@@ -356,6 +386,10 @@ def main():
         interrupted = True
         print("\ninterrupted: keeping what was recorded so far")
     rec.close()
+    if li is not None:
+        li.terminate()
+        try: li.wait(timeout=3)
+        except Exception: li.kill()
 
     conf = {}
     for p in sorted(glob.glob("/etc/iptsd.conf") + glob.glob("/etc/iptsd.d/*.conf") + ["/etc/libinput/local-overrides.quirks"]):

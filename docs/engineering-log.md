@@ -1747,3 +1747,130 @@ installed file equals the repository's, libcamera 0.7.2-6.sl7.fc45 installed and
 two subpackages, the speaker plugin rebuilt with 51 checks passed and the volume still at 76 %, the
 touchpad node carries its four LIBINPUT_FUZZ properties, and the daemon's log has the firmware reporting
 110/55 g and no warning but the usual one about the stylus.
+
+## 2026-12-11 late afternoon: slow two-finger scrolls start late
+
+User: "when I'm using multi-finger gestures like scrolling, if I'm moving very slowly, it takes a bit
+before it actually starts to scroll. Single finger slow movements don't have this issue and move
+immediately, even slowly."
+
+Cause, from libinput's source (1.32.0, taken from Fedora's source package; the project's GitLab refuses
+automated fetches): `tp_gesture_detect_motion_gestures` decides nothing while both touches have moved
+less than 1 mm, has a shortcut by timeout only for fingers within 7 mm of each other along the pad and
+40 mm across, and otherwise waits until both have moved `min_move` = 1.5 mm from their positions at the
+start of the gesture (0.5 mm more per further finger). The scroll handler then works on per-frame
+deltas, so the travel up to that point is not scrolled later. `scroll.threshold` is 0 for touchpads:
+nothing else delays the start. One finger has no such threshold, only the hysteresis.
+The user's fingers in the Dec 4 recording are 10 to 23 mm apart along the pad, so the shortcut never
+applies. And iptsd scaled two-finger motion by 0.45 from the first frame (patch 0008, November), so
+libinput saw 1.5 mm after 3.3 mm of finger travel. Not new today, but today's review did not see it.
+
+Fix, iptsd patch 0018: the fingers of a gesture are reported unscaled until what has been reported of
+each is past libinput's distance plus 0.5 mm, then scaled. A gesture begins when the number of gesture
+fingers changes. `GestureStartScale` (default 1) is the scale of that first stretch.
+Direct test (the daemon's touch output with synthetic contacts): two fingers at 2 mm/s are reported 1.5 mm
+on after 3.3 mm of travel (1.66 s) with the old code and after 1.5 mm (0.75 s) with the new; three fingers
+2.0 mm after 3.4 mm before and 2.0 mm now; the second 20 mm of a 40 mm scroll are reported as 9.0 mm
+either way. Simulated on the Dec 4 recording, whose "slow" scrolls ran at 16 to 24 mm/s: recognisable
+after 192, 112, 160, 120 ms before and 144, 96, 104, 80 ms after; scroll travel in that phase 103 to
+111 mm; one-finger phases and the palm recording unchanged; touch state consistent throughout.
+What is left for two fingers is libinput's own 1.5 mm, 0.75 s at 2 mm/s.
+
+User, after installing that: "The problem is solved for two-finger scrolling, but three-finger swipes
+still exhibit the slow behavior."
+A swipe has a second threshold behind libinput's. libinput's swipe handlers send updates at once, but
+GNOME Shell 51 (`swipeTracker.js`, read out of libshell's resources) collects the unaccelerated deltas
+of a swipe and starts to follow it only at `DRAG_THRESHOLD_DISTANCE` = 16. libinput's unaccelerated
+touchpad deltas are 1000 dpi units times 0.9 times 0.2968, 10.5 per millimetre, so that is 1.52 mm. For
+three fingers: 2.0 mm for libinput, then 1.52 mm for the Shell, 3.5 mm on any touchpad. Here it was
+5.9 mm with everything scaled by 0.6, and still 4.2 mm with the first version of patch 0018, which
+stopped the unscaled stretch at libinput's distance.
+Patch 0018 now has a start travel and a start scale each for two fingers and for three and more
+(`TwoFingerStartTravel` 2.0, `MultiFingerStartTravel` 2.5 by default, `...StartScale` 1). The
+configuration here sets `MultiFingerStartTravel = 4.0` (both distances and a margin) and
+`MultiFingerStartScale = 2.0`. Direct test, three fingers at 2 mm/s until the Shell would follow:
+4.2 mm (2.1 s) with libinput's distance only, 3.5 mm (1.8 s) with both at the real motion, 1.8 mm
+(0.9 s) with both at scale 2; the 20 mm after that are reported as 12.0 mm in all three, the swipe
+scale of 0.6. The scale of 2 is a choice, to bring a swipe near what a scroll needs; it halves what
+three resting fingers have to shift before a swipe starts. Two-finger output is the same events as
+before this addition on both recordings. There is no recording with three fingers.
+The test files in the session's scratch directory were lost to a reboot; the direct test now lives in
+~/.cache/sl7-re/scripts (touchunit.cpp, unit.sh).
+
+User, after installing the swipe values: "Much better. I'm still noticing a bit of hitching with quick
+flicks with either two, or three fingers. This is certainly in how I'm flicking with my fingers, since
+when I'm careful, motion is smooth. Is there a bit more smoothing that can be done with multi-finger
+flicks to make it a bit more tolerant to janky human fingers?"
+
+Not smoothing: what a flick that is not clean looks like, and what the daemon made of it. The eight
+two-finger flicks of the Dec 4 recording (160 to 230 ms each):
+- the second finger came down 0 to 32 ms after the first, which had moved up to 2.3 mm by then;
+- the fingers left 8 to 24 ms apart in all eight, at 170 to 450 mm/s.
+The end. Each finger was held for the lift grace and coasted, but the one that left first was lifted
+first, and since this morning's patch 0017 ("only while there are two") the other one then stood still
+until its own grace ran out. libinput (`tp_gesture_update_finger_state`) debounces a change of the
+finger count for 100 ms while a scroll or swipe runs and carries on with the touches that remain, so
+every flick ended on a finger that had stopped: in the simulator all eight flicks have the fingers
+lifted in separate reports and the last one after a report without motion. That change was mine, made
+for the review's finding about one-finger flicks, and I had judged the remaining finger's coasting
+irrelevant because I assumed that libinput ends the scroll when the first finger goes. It does not.
+The start. With patch 0018 the first frame or two of a flick were reported at the start scale and the
+following ones at the motion scale: 0.2 0.6 0.9 0.5 0.6 0.7 mm per report, in all eight.
+Patch 0019:
+- the fingers of a gesture are lifted together (one whose grace has run out waits for the others that
+  have gone since, for at most another grace period); whether a held contact coasts is decided when it
+  disappears; the gesture's finger count follows the fingers up at once and down after 100 ms, so a
+  finger that outlasts its partner keeps the scroll's scale for as long as libinput keeps the scroll;
+- the start scale applies in full up to 20 mm/s; above that the reported speed stays what it was at
+  20 mm/s until the motion scale has caught up. A first version faded the scale linearly between 20
+  and 60 mm/s, which cannot be monotonic (the reported speed fell by 13 % and 36 % from one frame to the
+  next in the test of an accelerating flick).
+Checks. Direct test: fingers that leave 8, 16 and 24 ms apart are lifted in the same frame with no frame
+in which a held one stands still; one that leaves 56 ms early leaves the other at 0.44 to 0.46 mm per
+mm-frame and coasting when it goes; after 300 ms alone it is a pointer finger (1.00, no coasting); two
+and three fingers accelerating from rest are never reported slower than the frame before (0 % and 3 %).
+Simulated on the recording: 16 of 16 fingers lifted together and none after a still report (before:
+0 of 16 together, 8 after one); the starts read 0.1 0.3 0.4 0.5 0.6 0.7; the slow scrolls of the other
+phase are recognisable 16 ms later than with 0018, at 16 to 24 mm/s; one-finger phases and the palm
+recording unchanged; touch state consistent.
+Not looked at, for lack of data: three-finger flicks (there is no recording of any), and what libinput
+does with the uneven start, where one finger moves alone for up to 32 ms (pointer motion first), and
+with three fingers perhaps a scroll before the third is down, which libinput would then keep for
+100 ms. `tools/capture-feel.py flick` records flicks as they come and with care, and libinput's own
+events next to them when libinput-utils is installed.
+
+User, after installing that: ran `tools/capture-feel.py flick` with libinput-utils installed (20 natural
+and 7 careful two-finger flicks, 23 natural and 9 careful three-finger swipes, 4 slow starts; libinput's
+events of the virtual touchpad next to the raw frames).
+
+What libinput made of the natural ones (`liflick.py` lines its events up with each touch episode):
+- 17 of 20 scrolls and 16 of 23 swipes are clean: scroll or swipe from the first event, ended right
+  after the last motion. An uneven start does no harm: the fingers came down up to 32 ms apart and
+  libinput still began every swipe as a swipe (in its UNKNOWN and POINTER_MOTION states a change of the
+  finger count takes effect at once); twice the pointer moved by a few units before a scroll.
+- 2 scrolls and 6 swipes ended 39 to 72 ms after their last motion. In all eight the fingers left more
+  than a grace period apart (32 to 80 ms), and the last finger was not resting: raw speeds of 110 to
+  430 mm/s to the end, with a fading signal, a finger that drags on as the hand leaves.
+So the last patch was built on a wrong reading. libinput does not carry on with the fingers that
+remain while a finger-count change is pending: `tp_gesture_post_events` returns before posting anything
+("Don't send events when we're unsure in which mode we are"). The gesture falls silent for up to 100 ms
+or until all fingers are up, and ends late. For a swipe GNOME Shell judges the end by the velocity of
+the last 150 ms. The simulator agrees one to one: the gestures in which the daemon (patch 0019 as
+installed) lifts the fingers in separate reports are those eight.
+
+Patch 0019, second version: a finger of a gesture that has gone is kept while the gesture is in flight
+(another finger of it on the pad at 60 mm/s or more) and while others that went after it are within
+their grace period, for at most 150 ms; all are lifted in one report. Meanwhile it moves by what was
+reported for the fingers that are still there, and continues at their speed afterwards (its own last
+velocity was that of a faster moment). Distances between the first and the last finger leaving, from
+the raw frames: two fingers 0 to 32 ms, three fingers 0 to 80 ms natural and 0 to 48 ms careful.
+Checks: direct test (three fingers at 300 mm/s, one gone 80 ms and one 64 ms before the last: never
+fewer than three reported, the kept fingers' steps equal the real one's, all lifted 32 ms after the
+last went; a finger that leaves while two swipe on is kept 144 ms; one that leaves a slow scroll
+24 ms). Simulated on the flick recording: fingers lifted in one report in 20 of 20 natural scrolls
+(18 before) and 23 of 23 natural swipes (17 before), 9 of 9 careful swipes (7 before); the Dec 4 and
+palm recordings as before; touch state consistent in all three.
+Left as it is: the one slow three-finger start in which libinput's log shows a step in speed, where
+the start scale of 2 hands over to the swipe scale of 0.6 after 2 mm of travel.
+Not known until the next recording: whether libinput now ends those eight right after their last
+motion. The simulator says the finger count no longer changes, which is what silenced it.

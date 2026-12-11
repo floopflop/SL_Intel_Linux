@@ -98,7 +98,7 @@ can also pull in the newest kernel's `kernel-core` without its `kernel-modules` 
 `kernel-devel-matched` dependency); `install.sh deps` completes such a kernel.
 
 **Touchpad.** `iptsd/build.sh` clones the alex-lentz fork of iptsd (it carries the Sensel haptic
-touchpad support this laptop needs), applies the seventeen patches in `iptsd/patches/`, and builds it
+touchpad support this laptop needs), applies the nineteen patches in `iptsd/patches/`, and builds it
 with fmt, spdlog and inih from iptsd's own meson wraps, linked statically: the installed binaries
 depend only on the toolchain's runtime (glibc, libstdc++, libgcc_s). The distribution's sonames of
 two of them changed with this release (Fedora 44 to 45: fmt 11 to 12, spdlog 1.15 to 1.17; inih is
@@ -188,7 +188,12 @@ package (it says so if the patch needs porting).
 bridges three missing frames),
 `TwoFingerMotionScale` (0.45, scroll/pinch speed), `MultiFingerMotionScale` (0.6, three-finger
 gestures), `MotionScaleMaxSize` (1.68 cm, libinput's palm size: a longer touch, a resting thumb, is not
-counted as a finger for those two scales), `HysteresisMm` (0.12, libinput's dead zone: the travel before the pointer starts or
+counted as a finger for those two scales), `TwoFingerStartTravel`/`TwoFingerStartScale` (2.0 mm at 1.0) and
+`MultiFingerStartTravel`/`MultiFingerStartScale` (4.0 mm at 2.0): the start of a gesture is reported
+at the start scale and not at the motion scale, because libinput and GNOME Shell only react after the
+fingers have moved 1.5 mm (scroll) or 3.5 mm (swipe) and that travel is lost; with these values a slow
+scroll starts after 1.5 mm and a slow swipe after 1.8 mm of finger travel; lower `MultiFingerStartScale`
+towards 1 if resting fingers start swipes, `HysteresisMm` (0.12, libinput's dead zone: the travel before the pointer starts or
 reverses). Pointer feel, all per contact and in mm and mm/s: `FilterMinCutoff` (2.0 Hz; lower is
 steadier at rest and slower to start), `FilterBeta` (0.6; higher follows fast motion more closely
 and lets more noise into slow motion), `SettleMs`/`SettleSpeed` (150 / 8: after touch-down, motion
@@ -322,7 +327,7 @@ rebuilt the modules and the version lock kept libcamera).
 ## Diagnostics
 
 `tools/`: `sl7-touchpad` (click weight and haptic strength; installed to `/usr/local/bin`), `haptic.py` (root; send click thresholds or tick strength straight to the pad, for experiments), `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; restarts iptsd when done; raw heatmap +
-evdev recording with prompted gestures), `capture-feel.py` (root; `capture-feel.py palm` for thumbs and palms; a listen-only recording of the
+evdev recording with prompted gestures), `capture-feel.py` (root; `capture-feel.py palm` for thumbs and palms, `flick` for quick multi-finger flicks; a listen-only recording of the
 raw reports with timestamps and of the touchpad's input nodes, prompted for landing, lifting, slow
 motion, clicks and flicks; iptsd keeps running and `iptsd-replay` reads the result), `metrics.py` and `hmstats.py` (analyse an
 `iptsd-replay` run of such a recording: `iptsd/src/build/src/iptsd-replay <raw.bin>`).
