@@ -279,6 +279,50 @@ PipeWire that is when WirePlumber starts: `systemctl --user restart wireplumber`
 moment). A program that uses libcamera itself, such as `cam`, reads it at its own start.
 `LIBCAMERA_SOFTISP_NOTEMPORAL=1` in the environment disables the temporal filter for comparisons.
 
+## Firmware updates
+
+Microsoft ships this laptop's firmware (UEFI, the System Aggregator that the keyboard and battery hang
+off, Management Engine, touch, display and USB-C controllers) only inside its Windows driver pack, and
+not on the Linux firmware service that `fwupdmgr update` uses. `firmware/sl7-firmware` takes the pack
+and stages what is newer than installed through fwupd; the firmware flashes it at the next reboot, as
+it does for Windows.
+
+```
+./firmware/sl7-firmware check ~/Downloads/SurfaceLaptop7withIntel_Win11_26100_<version>.msi        # no root: installed -> pack
+sudo ./firmware/sl7-firmware stage ~/Downloads/SurfaceLaptop7withIntel_Win11_26100_<version>.msi   # asks first; then reboot on the charger
+sudo ./firmware/sl7-firmware check ~/Downloads/SurfaceLaptop7withIntel_Win11_26100_<version>.msi   # after the reboot: versions and what the firmware made of each attempt
+```
+
+The pack is the "Surface Laptop 7th Edition with Intel" download from Microsoft's download centre (0.9 GB).
+It needs `fwupd` and `7z` (`sudo dnf install 7zip`), and the charger: fwupd does not stage on battery.
+
+- **What it offers.** Every firmware package of the pack (18 capsules in 26.114.42377.0) whose GUID is
+  in this machine's own table of updatable components (the ESRT; 11 here, the other 7 are for other
+  variants of the model) and whose version is higher than the installed one. It never downgrades.
+  `--only uefi` (or `sam`, a GUID, several with commas) stages a part.
+- **fwupd's signature check is switched off while it stages, and back on afterwards.** fwupd installs
+  only archives signed for the Linux firmware service. The pack's signatures are Windows catalogs, which
+  fwupd does not read and would not trust, so `stage` says what it is about to do and asks; then it sets
+  `OnlyTrusted=false` in `/etc/fwupd/fwupd.conf`, stages, puts the file back byte for byte, and reads
+  from the running fwupd that the check is on again. That also happens when fwupd refuses a capsule or
+  the program is interrupted. After a crash or a power cut in those seconds the next run puts it back,
+  as does `sudo ./firmware/sl7-firmware restore`; `./firmware/sl7-firmware status` says how things stand.
+  If you set `OnlyTrusted=false` yourself, it is left alone.
+- **What protects the flash.** The capsules are Microsoft's files, byte for byte: each is checked to be
+  addressed to the component its `.inf` names and to be listed in the Microsoft catalog of its package,
+  and the firmware checks Microsoft's signature on it before flashing, whatever fwupd is set to. A
+  capsule the firmware rejects leaves the old version in place and shows up as the last attempt's
+  status in `check`.
+- **Run `check` again after the reboot.** A component can turn up that was up to date before: after
+  the UEFI and System Aggregator update of 26.114.42377.0 the firmware reported no version (0) for the
+  touch firmware, so the same version was offered and flashed once more, which put the number back.
+- The archives are kept in `~/.cache/sl7-firmware/` (28 MB per pack); unpacking needs a gigabyte there
+  for some seconds.
+
+It reads any Surface driver pack the same way and only offers what the machine's ESRT lists, but only
+this model's pack has been through it. `firmware/tests/check.py [PACK.msi]` runs its checks without
+root and without touching fwupd or firmware.
+
 ## Troubleshooting
 
 `./install.sh status` reports most of these. Kernel messages: `journalctl -kb`. Run `status` after
@@ -365,6 +409,7 @@ rebuilt the modules and the version lock kept libcamera).
 ## Diagnostics
 
 `gui/`: `sl7-settings`, the settings window (Tuning knobs), with its tests in `gui/tests/`.
+`firmware/`: `sl7-firmware` (Firmware updates), with its tests in `firmware/tests/`.
 `tools/`: `sl7-touchpad` (click weight and haptic strength; installed to `/usr/local/bin`), `haptic.py` (root; send click thresholds or tick strength straight to the pad, for experiments), `tpcheck.sh` (root; which device feeds libinput), `capture2.sh` (root; restarts iptsd when done; raw heatmap +
 evdev recording with prompted gestures), `capture-feel.py` (root; `capture-feel.py palm` for thumbs and palms, `flick` for quick multi-finger flicks; a listen-only recording of the
 raw reports with timestamps and of the touchpad's input nodes, prompted for landing, lifting, slow

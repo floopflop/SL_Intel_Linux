@@ -1,0 +1,1355 @@
+#!/usr/bin/python3 -I
+"""Firmware updates for a Surface from Microsoft's driver pack, without Windows.
+
+         sl7-firmware check PACK.msi              what the pack has for this machine: installed -> pack
+    sudo sl7-firmware stage PACK.msi              the same, then stage everything that is newer; asks first
+    sudo sl7-firmware stage PACK.msi --only uefi  only components whose name, file or GUID contains "uefi"
+         sl7-firmware status                      fwupd's signature check, what is staged; with sudo: the last attempts
+    sudo sl7-firmware restore                     switch fwupd's signature check back on after a run that was cut off
+         sl7-firmware prepare PACK.msi [DIR]      only turn the pack into fwupd archives (check and stage do this first)
+
+PACK.msi is the driver and firmware pack for the model from Microsoft's download centre, for example
+SurfaceLaptop7withIntel_Win11_26100_26.114.42377.0.msi. Nothing in it is specific to one model as far as this
+program is concerned: it reads every firmware package of the pack (the .inf files of class Firmware), and
+offers those whose GUID is in this machine's own table of updatable components (the ESRT).
+
+Staging hands a capsule to the firmware through fwupd. Nothing is flashed until the next reboot; the firmware
+then checks Microsoft's signature on each capsule and flashes it. `check` afterwards shows the new versions
+and, with sudo, what the firmware made of each attempt.
+
+fwupd installs only archives signed for the Linux firmware service (LVFS), and Microsoft does not publish
+Surface firmware there. So `stage` says what it is about to do and asks; then it sets OnlyTrusted=false in
+/etc/fwupd/fwupd.conf, stages, puts the file back as it was, and checks that fwupd reports the signature
+check as on again. That also happens when staging fails or the program is interrupted; after a crash or a
+power cut the next run (or `restore`) does it.
+
+Needs fwupd (fwupdmgr, fwupdtool) and 7-Zip (7z). How it works and what was tested: docs/engineering-log.md,
+2026-12-16.
+"""
+import argparse
+import array
+import fcntl
+import glob
+import hashlib
+import json
+import ntpath
+import os
+import pwd
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from xml.sax.saxutils import escape
+
+FORMAT = 2                                    # of the archives and manifest.json; those of another format are rebuilt
+FWUPD_CONF = "/etc/fwupd/fwupd.conf"
+STATE_DIR = "/var/lib/sl7-firmware"           # what was changed in fwupd.conf, until it is put back
+ESRT_DIR = "/sys/firmware/efi/esrt/entries"
+EFIVARS_DIR = "/sys/firmware/efi/efivars"
+DMI_DIR = "/sys/class/dmi/id"
+POWER_DIR = "/sys/class/power_supply"
+FOLLOW_SECONDS, RESTART_SECONDS = 4, 30       # how long fwupd gets to follow its file by itself, and after a restart
+FMP_CAPSULE = "6dcbd5ed-e82d-4c44-bda1-7194199ad92a"       # EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID
+FWUPDATE_VARS = "0abba7dc-e516-4167-bbf5-4d9d1c739416"     # where fwupd keeps "fwupd-<guid>-<n>": a staged capsule
+LAST_ATTEMPT = {0: "success", 1: "unsuccessful", 2: "insufficient resources", 3: "incorrect version",
+                4: "invalid image format", 5: "authentication error", 6: "AC power not connected",
+                7: "battery too low"}
+PROBLEMS = {"require-ac-power": "the charger is not connected", "system-power-too-low": "the battery is too low",
+            "lid-is-closed": "the lid is closed", "update-pending": "an update of it already waits for a reboot",
+            "update-in-progress": "an update is running"}            # why fwupd will not update a device right now
+GUID_RE = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+
+
+class Problem(Exception):
+    """Something the user has to read; the program ends with status 1."""
+
+
+class Interrupted(BaseException):
+    """A signal arrived while fwupd's signature check was off."""
+
+
+def say(text=""):
+    try:
+        print(text, flush=True)
+    except OSError:                           # the terminal went away; what has to be undone still gets undone
+        pass
+
+
+def run(cmd, timeout=120):
+    """(status, output) of a command; status 127 when it does not exist, 124 when it takes too long."""
+    try:
+        done = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                              timeout=timeout, check=False)
+    except FileNotFoundError:
+        return 127, ""
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    return done.returncode, done.stdout.decode("utf-8", "replace")
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read().strip()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The pack. An .msi is a compound file (the container of old Office documents) that holds database tables
+# and cabinets. The File table names every file, the cabinets hold them under their keys of that table.
+
+class CompoundFile:
+    """The streams of a compound file, by name."""
+    MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
+    LAST = 0xFFFFFFFC                         # sector numbers from here on are markers, not sectors
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, "rb")
+        head = self.f.read(512)
+        if len(head) < 512 or head[:8] != self.MAGIC:
+            raise Problem(f"{path} is not an .msi file")
+        shift, mini_shift = struct.unpack_from("<HH", head, 30)
+        if shift not in (9, 12) or mini_shift != 6:
+            raise Problem(f"{path}: an .msi with a sector layout this program does not know")
+        self.sector = 1 << shift
+        n_fat, first_dir, _, self.cutoff, first_minifat, _, first_difat, n_difat = struct.unpack_from("<8I", head, 44)
+        difat = list(struct.unpack_from("<109I", head, 76))
+        per, sector, seen = self.sector // 4, first_difat, 0
+        while sector < self.LAST and seen <= n_difat:
+            block = struct.unpack(f"<{per}I", self._sectors(sector, 1))
+            difat.extend(block[:-1])
+            sector, seen = block[-1], seen + 1
+        self.fat = self._numbers(b"".join(self._sectors(s, 1) for s in difat if s < self.LAST)[:n_fat * self.sector])
+        self.minifat = self._numbers(self._chain(first_minifat)) if first_minifat < self.LAST else array.array("I")
+        self.streams, self._mini, self._root = {}, None, (self.LAST, 0)
+        directory = self._chain(first_dir)
+        for offset in range(0, len(directory) - 127, 128):
+            name_bytes, kind = struct.unpack_from("<HB", directory, offset + 64)
+            start, size = struct.unpack_from("<IQ", directory, offset + 116)
+            if shift == 9:
+                size &= 0xFFFFFFFF
+            if kind == 5:
+                self._root = (start, size)
+            elif kind == 2 and 2 <= name_bytes <= 64:
+                name = directory[offset:offset + name_bytes - 2].decode("utf-16-le", "replace")
+                self.streams[msi_stream_name(name)] = (start, size)
+
+    @staticmethod
+    def _numbers(data):
+        numbers = array.array("I")
+        if numbers.itemsize != 4:
+            raise Problem("this Python has no 4-byte unsigned type")
+        numbers.frombytes(data[:len(data) // 4 * 4])
+        if sys.byteorder == "big":
+            numbers.byteswap()
+        return numbers
+
+    def _sectors(self, first, count, whole=True):
+        self.f.seek((first + 1) * self.sector)
+        data = self.f.read(count * self.sector)
+        if whole and len(data) != count * self.sector:
+            raise Problem(f"{self.path} is cut short; download it again")
+        return data
+
+    def _runs(self, start):
+        """The sectors of a chain as (first, count) stretches that lie one after the other in the file."""
+        fat, sector, total = self.fat, start, 0
+        while sector < self.LAST:
+            first, count = sector, 1
+            while True:
+                if sector >= len(fat):
+                    raise Problem(f"{self.path} is damaged (a sector chain leaves the file)")
+                if fat[sector] != sector + 1 or count >= 4096:
+                    break
+                sector, count = sector + 1, count + 1
+            yield first, count
+            sector, total = fat[sector], total + count
+            if total > len(fat):
+                raise Problem(f"{self.path} is damaged (a sector chain runs in a circle)")
+
+    def _chain(self, start):
+        return b"".join(self._sectors(first, count) for first, count in self._runs(start))
+
+    def _pieces(self, name):
+        if name not in self.streams:
+            raise Problem(f"{self.path} has no '{name}'; is it a driver pack?")
+        start, size = self.streams[name]
+        left = size
+        if size < self.cutoff:                # small streams live in 64-byte sectors inside the root's stream
+            if self._mini is None:
+                self._mini = self._chain(self._root[0])[:self._root[1]]
+            sector, steps = start, 0
+            while left > 0 and sector < self.LAST:
+                if sector >= len(self.minifat) or steps > len(self.minifat):
+                    raise Problem(f"{self.path} is damaged (stream '{name}')")
+                piece = self._mini[sector * 64:sector * 64 + 64][:left]
+                yield piece
+                left -= len(piece)
+                sector, steps = self.minifat[sector], steps + 1
+                if not piece:
+                    break
+        else:
+            for first, count in self._runs(start):
+                if left <= 0:
+                    break
+                piece = self._sectors(first, count, whole=False)[:left]
+                yield piece
+                left -= len(piece)
+                if not piece:
+                    break
+        if left > 0:
+            raise Problem(f"{self.path} is cut short (stream '{name}' lacks {left} bytes); download it again")
+
+    def read(self, name):
+        return b"".join(self._pieces(name))
+
+    def copy(self, name, path):
+        with open(path, "wb") as out:
+            for piece in self._pieces(name):
+                out.write(piece)
+
+
+MSI_NAME_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+
+
+def msi_stream_name(name):
+    """A stream's name as the .msi means it: two characters are packed into one, tables get a leading '!'."""
+    out = []
+    for ch in name:
+        code = ord(ch)
+        if 0x3800 <= code < 0x4800:
+            out.append(MSI_NAME_CHARS[(code - 0x3800) & 0x3F] + MSI_NAME_CHARS[(code - 0x3800) >> 6])
+        elif 0x4800 <= code < 0x4840:
+            out.append(MSI_NAME_CHARS[code - 0x4800])
+        elif code == 0x4840:
+            out.append("!")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def msi_strings(pool, data):
+    """The string table of an .msi: (strings by number, bytes a table uses to refer to one)."""
+    words = struct.unpack(f"<{len(pool) // 2}H", pool[:len(pool) // 2 * 2])
+    if len(words) < 2:
+        raise Problem("the pack's string table is empty")
+    codepage = words[0] | ((words[1] & 0x7FFF) << 16)
+    encoding = "utf-8" if codepage in (0, 65001) else f"cp{codepage}"
+    try:
+        "".encode(encoding)
+    except LookupError:
+        encoding = "latin-1"
+
+    def walk(long_high_first):
+        strings, offset, i = [""], 0, 1
+        while i < len(words) // 2:
+            length, refs = words[2 * i], words[2 * i + 1]
+            i += 1
+            if length == 0 and refs == 0:
+                strings.append("")
+                continue
+            if length == 0:                   # a string of 64 KiB or more takes two entries
+                if i >= len(words) // 2:
+                    break
+                low, high = words[2 * i], words[2 * i + 1]
+                length = (refs << 16) + low if long_high_first else (high << 16) + low
+                i += 1
+            strings.append(data[offset:offset + length].decode(encoding, "replace"))
+            offset += length
+        return strings, offset
+
+    for variant in (False, True):             # the two readings differ only for such long strings
+        strings, used = walk(variant)
+        if used == len(data):
+            return strings, (3 if words[1] & 0x8000 else 2)
+    raise Problem("the pack's string table does not add up; is the download complete?")
+
+
+class Msi:
+    """The tables of an .msi that say which files it holds and where."""
+
+    def __init__(self, path):
+        self.path = path
+        self.cf = CompoundFile(path)
+        self.strings, self.ref = msi_strings(self.cf.read("!_StringPool"), self.cf.read("!_StringData"))
+        self.columns = {}
+        for table, number, name, kind in self._rows("!_Columns", [("s", self.ref), ("i", 2), ("s", self.ref), ("i", 2)]):
+            self.columns.setdefault(table, []).append((number, name, kind))
+
+    def _rows(self, stream, layout):
+        if stream not in self.cf.streams:
+            return []
+        data = self.cf.read(stream)
+        width = sum(size for _, size in layout)
+        count = len(data) // width
+        if count * width != len(data):
+            raise Problem(f"the pack's table {stream[1:]} has an unexpected layout")
+        columns, offset = [], 0
+        for kind, size in layout:             # a table is stored column by column
+            values = []
+            for row in range(count):
+                raw = int.from_bytes(data[offset + row * size:offset + (row + 1) * size], "little")
+                if kind == "s":
+                    values.append(self.strings[raw] if raw < len(self.strings) else "")
+                else:
+                    values.append(None if raw == 0 else raw - (1 << (size * 8 - 1)))
+            columns.append(values)
+            offset += count * size
+        return list(zip(*columns))
+
+    def table(self, name):
+        """The rows of a table as dictionaries; an empty list when the pack has no such table."""
+        columns = sorted(self.columns.get(name, []))
+        layout = []
+        for _, _, kind in columns:
+            if kind & 0x0800 and kind & 0xFF:                 # a string
+                layout.append(("s", self.ref))
+            elif kind & 0x0800:                               # a binary object: a reference of two bytes
+                layout.append(("i", 2))
+            else:
+                layout.append(("i", 4 if kind & 0xFF == 4 else 2))
+        names = [column_name for _, column_name, _ in columns]
+        return [dict(zip(names, row)) for row in self._rows("!" + name, layout)]
+
+    def files(self):
+        """Every file of the pack: {key, name, folder, size}; key is its name inside the cabinets."""
+        directories = {row["Directory"]: row for row in self.table("Directory")}
+
+        def folder(key, depth=0):
+            row = directories.get(key)
+            if row is None or depth > 64:
+                return ""
+            name = (row.get("DefaultDir") or "").split(":")[0].split("|")[-1]
+            parent = folder(row.get("Directory_Parent"), depth + 1) if row.get("Directory_Parent") != key else ""
+            return parent if name in ("", ".", "SourceDir") else (parent + "/" + name).lstrip("/")
+
+        components = {row["Component"]: row.get("Directory_") for row in self.table("Component")}
+        out = []
+        for row in self.table("File"):
+            out.append({"key": row["File"], "name": (row.get("FileName") or "").split("|")[-1],
+                        "folder": folder(components.get(row.get("Component_"))), "size": row.get("FileSize") or 0})
+        if not out:
+            raise Problem(f"{self.path} lists no files; is it a driver pack?")
+        return out
+
+    def cabinets(self, work):
+        """Paths of the pack's cabinets; those inside the .msi are copied to the directory work first."""
+        paths = []
+        for row in self.table("Media"):
+            name = row.get("Cabinet") or ""
+            if name.startswith("#"):
+                if name[1:] not in self.cf.streams:
+                    raise Problem(f"{self.path} lacks its cabinet {name[1:]}; download it again")
+                path = os.path.join(work, f"cabinet{len(paths)}.cab")
+                self.cf.copy(name[1:], path)
+                paths.append(path)
+            elif name:
+                path = os.path.join(os.path.dirname(self.path), name)
+                if not os.path.isfile(path):
+                    raise Problem(f"{name}, which belongs to {self.path}, is not next to it")
+                paths.append(path)
+        if not paths:
+            raise Problem(f"{self.path} holds no cabinets; is it a driver pack?")
+        return paths
+
+
+def find_7z():
+    for name in ("7z", "7zz"):
+        path = shutil.which(name)
+        if path:
+            return path
+    raise Problem("7-Zip is needed to unpack the driver pack: sudo dnf install 7zip   (Debian, Ubuntu: sudo apt install 7zip)")
+
+
+def extract(sevenz, cabinets, keys, dest):
+    """Unpack the files with these keys from the cabinets into dest (flat); complains when one is missing."""
+    os.makedirs(dest, exist_ok=True)
+    keys = sorted(set(keys))
+    for cabinet in cabinets:
+        for i in range(0, len(keys), 200):
+            status, output = run([sevenz, "e", "-y", "-bd", "-o" + dest, cabinet] + keys[i:i + 200], timeout=1800)
+            if status != 0:
+                raise Problem(f"7-Zip could not unpack the driver pack (status {status}):\n{output[-800:]}")
+    missing = [key for key in keys if not os.path.isfile(os.path.join(dest, key))]
+    if missing:
+        raise Problem(f"the driver pack lacks {len(missing)} of the files it lists, for example {missing[0]}; download it again")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The firmware packages of a pack. Each is a Windows driver package whose .inf says which component
+# (FirmwareId, the GUID the firmware lists in its ESRT), which version and which capsule file.
+
+def inf_text(data):
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    if data[:3] == b"\xef\xbb\xbf":
+        return data[3:].decode("utf-8", "replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")
+
+
+def inf_fields(line):
+    """The comma-separated fields of an .inf line, without their quotes."""
+    fields, field, quoted = [], "", False
+    for ch in line:
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "," and not quoted:
+            fields.append(field.strip())
+            field = ""
+        else:
+            field += ch
+    fields.append(field.strip())
+    return fields
+
+
+def inf_sections(text):
+    """{section name in lower case: its lines, without comments}."""
+    sections, current = {}, None
+    for raw in text.splitlines():
+        line, quoted = "", False
+        for ch in raw:
+            if ch == '"':
+                quoted = not quoted
+            elif ch == ";" and not quoted:
+                break
+            line += ch
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1].strip().lower(), [])
+        elif current is not None:
+            current.append(line)
+    return sections
+
+
+def firmware_in_inf(text):
+    """The firmware an .inf installs: a list of {guid, version, file, name, driver_version, date, catalog},
+    and of (reason) strings for entries that cannot be used."""
+    sections = inf_sections(text)
+    strings = {}
+    for line in sections.get("strings", []):
+        key, sep, value = line.partition("=")
+        if sep:
+            strings[key.strip().lower()] = value.strip().strip('"')
+
+    def resolve(value):
+        return re.sub(r"%([^%\s]+)%", lambda m: strings.get(m.group(1).lower(), m.group(0)), value)
+
+    version = {}
+    for line in sections.get("version", []):
+        key, sep, value = line.partition("=")
+        if sep:
+            version[key.strip().lower()] = resolve(value.strip().strip('"'))
+    date, driver_version = "", ""
+    match = re.match(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*(?:,\s*([\d.]+))?", version.get("driverver", ""))
+    if match:
+        date = f"{match.group(3)}-{int(match.group(1)):02d}-{int(match.group(2)):02d}"
+        driver_version = match.group(4) or ""
+
+    names = {}                                # GUID -> what the .inf calls the device with that hardware id
+    for lines in sections.values():
+        for line in lines:
+            match = re.search(r"UEFI\\RES_\{(" + GUID_RE + r")\}", line, re.I)
+            if match and "=" in line:
+                names.setdefault(match.group(1).lower(), resolve(line.split("=", 1)[0].strip()).strip('"'))
+
+    found, unusable = [], []
+    for lines in sections.values():
+        registry = {}
+        for line in lines:
+            fields = inf_fields(line)
+            if len(fields) >= 5 and fields[0].upper() == "HKR":
+                registry[fields[2].lower()] = resolve(",".join(fields[4:]))
+        if "firmwareid" not in registry or "firmwarefilename" not in registry:
+            continue                          # without a file it only names a component (Microsoft's "null capsule")
+        match = re.search(GUID_RE, registry["firmwareid"])
+        if not match:
+            unusable.append(f"a FirmwareId that is no GUID: {registry['firmwareid']}")
+            continue
+        guid = match.group(0).lower()
+        try:
+            number = int(registry.get("firmwareversion", ""), 0)
+        except ValueError:
+            unusable.append(f"no usable FirmwareVersion for {guid}")
+            continue
+        file_name = ntpath.basename(registry.get("firmwarefilename", "").strip())
+        if not file_name or not 0 < number <= 0xFFFFFFFF:
+            unusable.append(f"no capsule file name or no version for {guid}")
+            continue
+        found.append({"guid": guid, "version": number, "file": file_name, "name": names.get(guid, ""),
+                      "driver_version": driver_version, "date": date,
+                      "catalog": ntpath.basename(version.get("catalogfile", ""))})
+    return found, unusable
+
+
+def capsule_targets(data):
+    """The GUIDs a capsule file is addressed to; ValueError says why it is not a capsule this program knows."""
+    try:
+        header_size, _flags, image_size = struct.unpack_from("<III", data, 16)
+        outer = str(uuid.UUID(bytes_le=bytes(data[:16])))
+        if image_size != len(data):
+            raise ValueError(f"its header says {image_size} bytes, the file has {len(data)}")
+        if outer != FMP_CAPSULE:
+            return [outer]
+        _version, drivers, payloads = struct.unpack_from("<IHH", data, header_size)
+        offsets = struct.unpack_from(f"<{drivers + payloads}Q", data, header_size + 8)
+        targets = []
+        for offset in offsets[drivers:]:
+            position = header_size + offset
+            if position + 20 > len(data):
+                raise ValueError("a payload lies outside the file")
+            targets.append(str(uuid.UUID(bytes_le=bytes(data[position + 4:position + 20]))))
+        if not targets:
+            raise ValueError("it holds no payload")
+        return targets
+    except struct.error:
+        raise ValueError("it is too short for a capsule header") from None
+
+
+def capsule_fault(entry, data, catalog):
+    """Why this file must not be used as the capsule of entry (a firmware of an .inf); None when it may.
+    catalog is the content of the package's Microsoft catalog, or None when the pack has none."""
+    try:
+        targets = capsule_targets(data)
+    except ValueError as error:
+        return f"{entry['capsule']} is not a capsule this program knows: {error}"
+    if set(targets) != {entry["guid"]}:
+        return f"{entry['capsule']} is addressed to {', '.join(sorted(set(targets)))}, but {entry['inf']} offers it for {entry['guid']}"
+    if catalog is None:
+        return f"{entry['inf']} has no catalog in the pack to check {entry['capsule']} against"
+    if hashlib.sha256(data).digest() not in catalog and hashlib.sha1(data).digest() not in catalog:
+        return f"{entry['capsule']} is not the file that Microsoft's catalog {entry['catalog']} lists"
+    return None
+
+
+def metainfo(entry, pack_name):
+    """What tells fwupd which component an archive is for. The version is the ESRT number as it is, in
+    decimal: fwupd turns a bare number into the device's own version format (for these devices the number
+    itself), so it compares equal to what the device reports once the update is in. Anything with a dot
+    is taken as it stands and never equals the device's version: fwupd then accepts a reinstall as an
+    upgrade and writes a successful update into its history as failed ("expected 184626571.0 and got
+    184626571"). `fwupdmgr get-details` shows such an archive with "->convert_version not implemented":
+    that command does not ask the real device; installing does."""
+    name = entry["name"] or entry["capsule"]
+    shown = entry["driver_version"] or f"0x{entry['version']:08x}"
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<component type="firmware">
+  <id>com.microsoft.surface.{entry['guid']}.firmware</id>
+  <name>{escape(name)}</name>
+  <summary>{escape(name)} firmware {escape(shown)}</summary>
+  <description><p>Unmodified from Microsoft's driver pack {escape(pack_name)} ({escape(entry['inf'])}, {escape(entry['capsule'])}).</p></description>
+  <provides>
+    <firmware type="flashed">{entry['guid']}</firmware>
+  </provides>
+  <url type="homepage">https://www.microsoft.com/surface</url>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <developer_name>Microsoft</developer_name>
+  <releases>
+    <release version="{entry['version']}" date="{entry['date'] or '1970-01-01'}" urgency="medium">
+      <checksum filename="{escape(entry['capsule'])}" target="content"/>
+      <description><p>{escape(name)} {escape(shown)} (ESRT version 0x{entry['version']:08x}). The machine restarts to apply this update; keep it on AC power and do not switch it off.</p></description>
+    </release>
+  </releases>
+  <custom>
+    <value key="LVFS::UpdateProtocol">org.uefi.capsule</value>
+  </custom>
+</component>
+"""
+
+
+def load_manifest(out_dir):
+    try:
+        with open(os.path.join(out_dir, "manifest.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("capsules"), list):
+        return None
+    for entry in manifest["capsules"]:        # the directory belongs to a user; root reads names from it
+        if not isinstance(entry, dict) or not isinstance(entry.get("cab"), str) or os.path.basename(entry["cab"]) != entry["cab"] \
+                or not isinstance(entry.get("version"), int) or not re.fullmatch(GUID_RE, str(entry.get("guid", ""))):
+            return None
+    return manifest
+
+
+def archives_intact(out_dir, manifest):
+    for entry in manifest["capsules"]:
+        path = os.path.join(out_dir, entry["cab"])
+        if not os.path.isfile(path) or sha256_file(path) != entry.get("cab_sha256"):
+            return False
+    return True
+
+
+def prepare(msi_path, out_dir):
+    """Turn the pack into one fwupd archive per firmware capsule in out_dir; returns the manifest. Archives
+    made from the same pack earlier are used again."""
+    if not os.path.isfile(msi_path):
+        raise Problem(f"{msi_path}: no such file")
+    say(f"Pack: {os.path.basename(msi_path)}")
+    digest = sha256_file(msi_path)
+    manifest = load_manifest(out_dir)
+    if manifest and manifest.get("format") == FORMAT and manifest.get("msi_sha256") == digest and archives_intact(out_dir, manifest):
+        return manifest
+    sevenz = find_7z()
+    fwupdtool = shutil.which("fwupdtool")
+    if not fwupdtool:
+        raise Problem("fwupdtool not found; install fwupd first")
+    pack = Msi(msi_path)
+    files = pack.files()
+    os.makedirs(out_dir, exist_ok=True)
+    leftovers = glob.glob(os.path.join(out_dir, ".work-*"))            # of a run that was killed
+    if os.listdir(out_dir) and manifest is None and not leftovers:
+        raise Problem(f"{out_dir} is not empty and was not made by this program; choose another directory")
+    for old in [os.path.join(out_dir, entry["cab"]) for entry in (manifest or {}).get("capsules", [])] + [os.path.join(out_dir, "manifest.json")]:
+        if os.path.isfile(old):
+            os.unlink(old)
+    for old in leftovers:
+        shutil.rmtree(old, ignore_errors=True)
+    say("  unpacking (once per pack; takes up to a minute and a gigabyte of room in the cache while it runs) ...")
+    work = tempfile.mkdtemp(prefix=".work-", dir=out_dir)
+    try:
+        cabinets = pack.cabinets(work)
+        by_place = {(f["folder"].lower(), f["name"].lower()): f for f in files}
+        by_name = {}
+        for f in files:
+            by_name.setdefault(f["name"].lower(), []).append(f)
+        infs = [f for f in files if f["name"].lower().endswith(".inf")]
+        extract(sevenz, cabinets, [f["key"] for f in infs], os.path.join(work, "inf"))
+        entries, skipped = [], []
+        for inf in infs:
+            with open(os.path.join(work, "inf", inf["key"]), "rb") as f:
+                found, unusable = firmware_in_inf(inf_text(f.read()))
+            skipped += [{"inf": inf["name"], "reason": reason} for reason in unusable]
+            for firmware in found:
+                same_name = by_name.get(firmware["file"].lower(), [])
+                capsule = by_place.get((inf["folder"].lower(), firmware["file"].lower())) or (same_name[0] if len(same_name) == 1 else None)
+                if capsule is None:
+                    skipped.append({"inf": inf["name"], "reason": f"it names {firmware['file']}, which the pack does not hold"})
+                    continue
+                catalog = by_place.get((inf["folder"].lower(), firmware["catalog"].lower()))
+                entries.append(dict(firmware, inf=inf["name"], capsule=capsule["name"], key=capsule["key"],
+                                    catalog_key=catalog["key"] if catalog else None))
+        wanted = [e["key"] for e in entries] + [e["catalog_key"] for e in entries if e["catalog_key"]]
+        if wanted:
+            extract(sevenz, cabinets, wanted, os.path.join(work, "payload"))
+        capsules, seen = [], set()
+        for entry in entries:
+            with open(os.path.join(work, "payload", entry["key"]), "rb") as f:
+                data = f.read()
+            catalog = None
+            if entry["catalog_key"]:
+                with open(os.path.join(work, "payload", entry["catalog_key"]), "rb") as f:
+                    catalog = f.read()
+            reason = capsule_fault(entry, data, catalog)
+            identity = (entry["guid"], entry["version"], hashlib.sha256(data).hexdigest())
+            if reason is None and identity in seen:
+                continue
+            if reason:
+                skipped.append({"inf": entry["inf"], "reason": reason})
+                continue
+            seen.add(identity)
+            build = tempfile.mkdtemp(prefix="build-", dir=work)
+            with open(os.path.join(build, entry["capsule"]), "wb") as f:
+                f.write(data)
+            with open(os.path.join(build, "firmware.metainfo.xml"), "w", encoding="utf-8") as f:
+                f.write(metainfo(entry, os.path.basename(msi_path)))
+            cab = os.path.splitext(entry["capsule"])[0] + ".cab"
+            if any(c["cab"] == cab for c in capsules):
+                cab = f"{os.path.splitext(entry['capsule'])[0]}-{entry['guid'][:8]}.cab"
+            status, output = run([fwupdtool, "build-cabinet", os.path.join(out_dir, cab), os.path.join(build, entry["capsule"]),
+                                  os.path.join(build, "firmware.metainfo.xml")])
+            if status != 0 or not os.path.isfile(os.path.join(out_dir, cab)):
+                raise Problem(f"fwupdtool could not build the archive for {entry['capsule']} (status {status}):\n{output[-800:]}")
+            capsules.append({"name": entry["name"] or entry["capsule"], "guid": entry["guid"], "version": entry["version"],
+                             "driver_version": entry["driver_version"], "date": entry["date"], "inf": entry["inf"],
+                             "capsule": entry["capsule"], "capsule_sha256": identity[2], "cab": cab,
+                             "cab_sha256": sha256_file(os.path.join(out_dir, cab))})
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    manifest = {"format": FORMAT, "pack": os.path.basename(msi_path), "msi_sha256": digest, "capsules": capsules, "skipped": skipped}
+    with open(os.path.join(out_dir, "manifest.json.new"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=1)
+        f.write("\n")
+    os.replace(os.path.join(out_dir, "manifest.json.new"), os.path.join(out_dir, "manifest.json"))
+    return manifest
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Who runs this, and where the archives go.
+
+def invoking_user():
+    """The user behind sudo, or None when this is not root reached through sudo."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        user = pwd.getpwuid(int(os.environ.get("SUDO_UID", "")))
+    except (ValueError, KeyError):
+        return None
+    return user if user.pw_uid != 0 else None
+
+
+def default_out_dir(msi_path):
+    user = invoking_user()
+    if user:
+        cache = os.path.join(user.pw_dir, ".cache")
+    else:
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.splitext(os.path.basename(msi_path))[0]) or "pack"
+    return os.path.join(cache, "sl7-firmware", stem)
+
+
+def prepared(msi_path, out_dir=None):
+    """(manifest, directory of the archives). Under sudo the pack is unpacked as the user who called sudo:
+    it is a download, and its archives belong in that user's cache."""
+    msi_path = os.path.abspath(msi_path)
+    out_dir = os.path.abspath(out_dir) if out_dir else default_out_dir(msi_path)
+    user = invoking_user()
+    if user is None:
+        return prepare(msi_path, out_dir), out_dir
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": user.pw_dir, "USER": user.pw_name,
+           "LOGNAME": user.pw_name, "LANG": os.environ.get("LANG", "C.UTF-8")}
+    done = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "prepare", msi_path, out_dir, "--quiet"],
+                          user=user.pw_uid, group=user.pw_gid, extra_groups=os.getgrouplist(user.pw_name, user.pw_gid),
+                          env=env, check=False)
+    manifest = load_manifest(out_dir) if done.returncode == 0 else None
+    if manifest is None:
+        raise Problem("the pack could not be prepared (see above)")
+    return manifest, out_dir
+
+
+# ---------------------------------------------------------------------------------------------------------
+# This machine.
+
+def read_esrt():
+    """The firmware's table of updatable components: {guid: {installed, lowest, last_version, last_status}};
+    None when only root may read it."""
+    if not os.path.isdir(ESRT_DIR):
+        raise Problem(f"this machine has no {ESRT_DIR}: it was not booted in UEFI mode, or its firmware takes no capsule updates")
+    table = {}
+    for entry in sorted(glob.glob(os.path.join(ESRT_DIR, "entry*"))):
+        try:
+            table[read_text(os.path.join(entry, "fw_class")).lower()] = {
+                "installed": int(read_text(os.path.join(entry, "fw_version"))),
+                "lowest": int(read_text(os.path.join(entry, "lowest_supported_fw_version"))),
+                "last_version": int(read_text(os.path.join(entry, "last_attempt_version"))),
+                "last_status": int(read_text(os.path.join(entry, "last_attempt_status")))}
+        except PermissionError:
+            return None
+        except (OSError, ValueError) as error:
+            raise Problem(f"cannot read {entry}: {error}") from None
+    return table
+
+
+def fwupd_devices():
+    """What fwupd can update through UEFI capsules: {guid: {name, updatable, problems, installed, lowest}};
+    None when fwupd cannot be asked. A device fwupd will not update right now (no charger, for example) is
+    not updatable and has problems."""
+    status, output = run(["fwupdmgr", "get-devices", "--json"], timeout=90)
+    if status != 0:
+        return None
+    try:
+        devices = json.loads(output[output.index("{"):])["Devices"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    table = {}
+    for device in devices:
+        if not isinstance(device, dict) or (device.get("Plugin") != "uefi_capsule" and "org.uefi.capsule" not in (device.get("Protocols") or [])):
+            continue
+        for guid in device.get("Guid") or []:
+            table[str(guid).lower()] = {"name": device.get("Name", ""), "updatable": "updatable" in (device.get("Flags") or []),
+                                        "problems": [str(p) for p in device.get("Problems") or []],
+                                        "installed": device.get("VersionRaw"), "lowest": device.get("VersionLowestRaw")}
+    return table
+
+
+def staged_guids():
+    """GUIDs of the capsules fwupd has staged for the next boot (it keeps an EFI variable for each); None
+    when the EFI variables cannot be seen."""
+    if not os.path.isdir(EFIVARS_DIR):
+        return None
+    found = set()
+    for path in glob.glob(os.path.join(EFIVARS_DIR, f"fwupd-*-{FWUPDATE_VARS}")):
+        match = re.match(r"fwupd-(" + GUID_RE + r")-\d+-", os.path.basename(path))
+        if match:
+            found.add(match.group(1).lower())
+    return found
+
+
+def on_ac_power():
+    """Whether a charger is connected; None when the machine has nothing to ask."""
+    answer = None
+    for supply in glob.glob(os.path.join(POWER_DIR, "*")):
+        try:
+            if read_text(os.path.join(supply, "type")) in ("Battery", "UPS"):
+                continue
+            online = read_text(os.path.join(supply, "online")) == "1"
+        except OSError:
+            continue
+        answer = online or bool(answer)
+    return answer
+
+
+def machine_line():
+    parts = []
+    for name in ("sys_vendor", "product_name", "bios_version"):
+        try:
+            parts.append(read_text(os.path.join(DMI_DIR, name)))
+        except OSError:
+            parts.append("?")
+    return f"Machine: {parts[0]} {parts[1]}, BIOS {parts[2]}"
+
+
+def survey(manifest, only=None):
+    """Compare the pack with the machine and print it. Returns the capsules to stage, each with "blocked":
+    why fwupd will not take it right now, or None."""
+    esrt = read_esrt()
+    fwupd = fwupd_devices()
+    if esrt is None and fwupd is not None:
+        machine = {guid: dict(device, last_version=0, last_status=0) for guid, device in fwupd.items()
+                   if isinstance(device["installed"], int) and isinstance(device["lowest"], int)}
+    else:
+        machine = esrt
+    if not machine:
+        raise Problem("cannot read which firmware this machine has: run this with sudo")
+    say(machine_line())
+    say()
+    best = {}                                 # one capsule per component: the newest the pack has
+    for entry in manifest["capsules"]:
+        if entry["guid"] in machine and (entry["guid"] not in best or entry["version"] > best[entry["guid"]]["version"]):
+            best[entry["guid"]] = entry
+    staged, todo = staged_guids() or set(), []
+    for guid, entry in sorted(best.items(), key=lambda item: item[1]["name"].lower()):
+        have = machine[guid]
+        ready = False
+        if entry["version"] < have["lowest"]:
+            verdict = "below the lowest version the firmware accepts, skipped"
+        elif entry["version"] < have["installed"]:
+            verdict = "installed is newer, skipped"
+        elif entry["version"] == have["installed"]:
+            verdict = "up to date"
+        elif guid in staged:
+            verdict = "UPDATE STAGED, waits for the reboot"
+        elif fwupd is not None and guid not in fwupd:
+            verdict = "update available, but fwupd does not list this component: cannot be staged"
+        elif fwupd is not None and not fwupd[guid]["updatable"] and not fwupd[guid]["problems"]:
+            verdict = "update available, but fwupd does not allow updating this component: cannot be staged"
+        else:
+            verdict, ready = "UPDATE AVAILABLE", True
+            problems = [] if fwupd is None or fwupd[guid]["updatable"] else fwupd[guid]["problems"]
+            entry = dict(entry, blocked=", ".join(PROBLEMS.get(p, p) for p in problems) or None)
+            if entry["blocked"]:
+                verdict += f", but fwupd will not stage it now: {entry['blocked']}"
+        chosen = ready and (not only or any(word in f"{entry['name']} {entry['capsule']} {guid}".lower() for word in only))
+        if ready and not chosen:
+            verdict += " (not selected by --only)"
+        say(f"{entry['name']}  ({guid})")
+        say(f"    installed 0x{have['installed']:08x}   this pack 0x{entry['version']:08x} = {entry['driver_version'] or '?'}   -> {verdict}")
+        if have.get("last_version"):
+            status = LAST_ATTEMPT.get(have["last_status"], f"status {have['last_status']}")
+            say(f"    last attempt: 0x{have['last_version']:08x}, {status}")
+        if chosen:
+            todo.append(entry)
+    for guid in sorted(set(machine) - set(best)):
+        say(f"No capsule in this pack for the component {guid} (installed 0x{machine[guid]['installed']:08x})")
+    others = len({e["guid"] for e in manifest["capsules"]} - set(machine))
+    if not best:
+        say()
+        raise Problem("none of this pack's firmware is for a component of this machine; this is not the pack for this model")
+    say()
+    if others:
+        say(f"{others} more capsule(s) in the pack are for other variants of the model (other panels or sizes) and do not apply here.")
+    for item in manifest.get("skipped") or []:
+        say(f"Left out of the pack: {item.get('inf')}: {item.get('reason')}")
+    if esrt is None:
+        say("(Versions as fwupd reports them; with sudo this reads the firmware's own table and shows the last attempts.)")
+    return todo
+
+
+# ---------------------------------------------------------------------------------------------------------
+# fwupd's signature check.
+
+def daemon_only_trusted():
+    """What the running fwupd says about its signature check: True (on), False (off), None (cannot be asked)."""
+    status, output = run(["busctl", "--system", "get-property", "org.freedesktop.fwupd", "/", "org.freedesktop.fwupd", "OnlyTrusted"], timeout=40)
+    if status == 0 and output.split()[:1] == ["b"]:
+        return output.split()[1:2] == ["true"]
+    status, output = run(["gdbus", "call", "--system", "--dest", "org.freedesktop.fwupd", "--object-path", "/", "--method",
+                          "org.freedesktop.DBus.Properties.Get", "org.freedesktop.fwupd", "OnlyTrusted"], timeout=40)
+    if status == 0 and re.search(r"<(true|false)>", output):
+        return "<true>" in output
+    return None
+
+
+def restart_fwupd():
+    status, output = run(["systemctl", "restart", "fwupd.service"], timeout=90)
+    if status != 0:                           # no systemd: the daemon quits and is started again when asked
+        status, output = run(["fwupdmgr", "quit"], timeout=90)
+    return status == 0
+
+
+def settle(wanted):
+    """Make the running fwupd follow fwupd.conf and say whether it now reports the signature check as wanted
+    (True for on): True, False, or None when fwupd cannot be asked. fwupd watches its configuration file, so
+    it usually follows by itself; if it has not after a few seconds it is restarted."""
+    deadline = time.monotonic() + FOLLOW_SECONDS
+    while time.monotonic() < deadline:
+        state = daemon_only_trusted()
+        if state is None:
+            break
+        if state == wanted:
+            return True
+        time.sleep(0.3)
+    restart_fwupd()
+    deadline, unknown = time.monotonic() + RESTART_SECONDS, 0
+    while time.monotonic() < deadline and unknown < 3:
+        state = daemon_only_trusted()
+        if state == wanted:
+            return True
+        unknown = unknown + 1 if state is None else 0
+        time.sleep(0.5)
+    return None if unknown else False
+
+
+def conf_edit(text, value):
+    """fwupd.conf with OnlyTrusted in [fwupd] set to value, or without it when value is None.
+    Returns (the new text, the value it had or None)."""
+    lines = text.splitlines(keepends=True)
+    newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+    section, header, found, previous = None, None, [], None
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1].strip()
+            if section == "fwupd" and header is None:
+                header = i
+            continue
+        match = re.match(r"\s*OnlyTrusted\s*=\s*(.*?)\s*$", line.rstrip("\r\n")) if section == "fwupd" else None
+        if match:
+            found.append(i)
+            previous = match.group(1)         # of several, the last one counts
+    if value is None:
+        for i in reversed(found):
+            del lines[i]
+    elif found:
+        for i in found:
+            lines[i] = f"OnlyTrusted={value}{newline}"
+    elif header is not None:
+        if not lines[header].endswith(("\n", "\r")):
+            lines[header] += newline
+        lines.insert(header + 1, f"OnlyTrusted={value}{newline}")
+    else:
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] += newline
+        lines += [f"[fwupd]{newline}", f"OnlyTrusted={value}{newline}"]
+    return "".join(lines), previous
+
+
+def replace_file(path, data):
+    """Give a file new content in one step, so that fwupd (which watches it) and a power cut see the old
+    file or the new one, never half of one. Owner, mode and security label are those of the old file."""
+    path = os.path.realpath(path)
+    old = os.stat(path)
+    handle, new = tempfile.mkstemp(prefix=".sl7-firmware-", dir=os.path.dirname(path))
+    try:
+        os.fchmod(handle, old.st_mode & 0o7777)
+        os.fchown(handle, old.st_uid, old.st_gid)
+        try:
+            os.setxattr(new, "security.selinux", os.getxattr(path, "security.selinux"))
+        except OSError:                       # no SELinux, or the label a new file gets there is right anyway
+            pass
+        os.write(handle, data)
+        os.fsync(handle)
+        os.close(handle)
+        handle = None
+        os.replace(new, path)
+    except BaseException:
+        if handle is not None:
+            os.close(handle)
+        try:
+            os.unlink(new)
+        except FileNotFoundError:
+            pass
+        raise
+    directory = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def state_paths():
+    return os.path.join(STATE_DIR, "signature-check-off.json"), os.path.join(STATE_DIR, "fwupd.conf.before")
+
+
+def load_state():
+    try:
+        with open(state_paths()[0], encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (FileNotFoundError, PermissionError):
+        return None
+    except (OSError, ValueError):
+        return {}                             # there, but damaged: still something to put back
+
+
+class StagingLock:
+    """One run at a time may have fwupd's signature check off."""
+
+    def __enter__(self):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        os.chmod(STATE_DIR, 0o755)
+        self.f = open(os.path.join(STATE_DIR, "lock"), "w")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.f.close()
+            raise Problem("another sl7-firmware is staging right now; let it finish") from None
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def signature_check_off():
+    """Set OnlyTrusted=false in fwupd.conf, having first written down how to put it back. Returns False when
+    the file already says so (then nothing is changed and nothing is to be put back)."""
+    try:
+        with open(FWUPD_CONF, "rb") as f:
+            original = f.read()
+    except OSError as error:
+        raise Problem(f"cannot read {FWUPD_CONF}: {error}") from None
+    text = original.decode("utf-8", "surrogateescape")
+    changed, previous = conf_edit(text, "false")
+    if previous is not None and previous.strip().lower() in ("false", "0", "no"):
+        return False
+    changed = changed.encode("utf-8", "surrogateescape")
+    state_file, backup = state_paths()
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.chmod(STATE_DIR, 0o755)
+    with open(backup, "wb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(original)
+        f.flush()
+        os.fsync(f.fileno())
+    with open(state_file, "w", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o644)          # anyone may see that the check is off; the copy of the file stays root's
+        json.dump({"conf": FWUPD_CONF, "previous": previous, "changed_sha256": hashlib.sha256(changed).hexdigest(),
+                   "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    replace_file(FWUPD_CONF, changed)
+    return True
+
+
+def signature_check_restore():
+    """Put fwupd.conf back as it was before signature_check_off and make fwupd follow.
+    Returns None when there was nothing to put back, else whether fwupd reports the check as on again
+    (True, False, or "unknown" when fwupd cannot be asked)."""
+    state = load_state()
+    if state is None:
+        return None
+    state_file, backup = state_paths()
+    with open(FWUPD_CONF, "rb") as f:
+        current = f.read()
+    try:
+        with open(backup, "rb") as f:
+            original = f.read()
+    except OSError:
+        original = None
+    if original is not None and hashlib.sha256(current).hexdigest() == state.get("changed_sha256"):
+        replace_file(FWUPD_CONF, original)
+    else:                                     # the file was edited meanwhile: take back only our line
+        previous = state.get("previous") if isinstance(state.get("previous"), str) else None
+        text, now = conf_edit(current.decode("utf-8", "surrogateescape"), previous)
+        if now is not None and now.strip().lower() in ("false", "0", "no"):
+            replace_file(FWUPD_CONF, text.encode("utf-8", "surrogateescape"))
+    for path in (state_file, backup):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    reported = settle(True)
+    return "unknown" if reported is None else reported
+
+
+def recover(quiet=False):
+    """A run that was cut off may have left the signature check off: put it back (root), or say so."""
+    if load_state() is None:
+        return
+    if os.geteuid() != 0:
+        try:
+            with open(os.path.join(STATE_DIR, "lock")) as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say("fwupd's signature check is off for the moment: sl7-firmware is staging right now.")
+            say()
+            return
+        except OSError:
+            pass
+        say("WARNING: an earlier run was cut off and left fwupd's signature check OFF. Put it back with:")
+        say(f"    sudo {sys.argv[0]} restore")
+        say()
+        return
+    try:
+        with StagingLock():
+            say("An earlier run was cut off and left fwupd's signature check off; putting it back first.")
+            try:
+                result = signature_check_restore()
+            except OSError as error:
+                result = error
+            report_restore(result)
+    except Problem:
+        if not quiet:
+            raise
+
+
+def report_restore(result):
+    if isinstance(result, OSError):
+        raise Problem(f"{FWUPD_CONF} could not be put back: {result}\n"
+                      f"fwupd's signature check may still be OFF. Try: sudo {sys.argv[0]} restore")
+    if result is True:
+        say(f"fwupd's signature check is back on ({FWUPD_CONF} is as it was; fwupd reports OnlyTrusted=true).")
+    elif result == "unknown":
+        say(f"{FWUPD_CONF} is as it was. fwupd could not be asked whether it follows; to be sure: sudo systemctl restart fwupd")
+    elif result is False:
+        raise Problem(f"{FWUPD_CONF} was put back, but fwupd still reports its signature check as OFF.\n"
+                      f"Look for OnlyTrusted=false in {FWUPD_CONF}, remove it, then: sudo systemctl restart fwupd")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The commands.
+
+def need_root(what):
+    if os.geteuid() != 0:
+        raise Problem(f"{what} needs root: sudo {' '.join(sys.argv)}")
+
+
+def cmd_prepare(args):
+    out_dir = os.path.abspath(args.dir) if args.dir else default_out_dir(os.path.abspath(args.pack))
+    manifest = prepare(os.path.abspath(args.pack), out_dir)
+    if not args.quiet:
+        say(f"{len(manifest['capsules'])} firmware archive(s) in {out_dir}:")
+        for entry in manifest["capsules"]:
+            say(f"  {entry['cab']:<44} {entry['name']}  {entry['driver_version']}  ({entry['guid']})")
+        for item in manifest["skipped"]:
+            say(f"  left out: {item['inf']}: {item['reason']}")
+
+
+def cmd_check(args):
+    recover(quiet=True)
+    manifest, _ = prepared(args.pack)
+    todo = survey(manifest)
+    blocked = sorted({entry["blocked"] for entry in todo if entry["blocked"]})
+    if blocked:
+        say(f"{len(todo)} update(s) available, but fwupd will not stage now: {'; '.join(blocked)}. After that:  sudo {sys.argv[0]} stage {args.pack}")
+    elif todo:
+        say(f"{len(todo)} update(s) can be staged:  sudo {sys.argv[0]} stage {args.pack}")
+    else:
+        say("Nothing to stage.")
+    if daemon_only_trusted() is False and load_state() is None:
+        say(f"Note: fwupd's signature check is off on this machine (OnlyTrusted=false in {FWUPD_CONF}), not by this program.")
+
+
+def cmd_stage(args):
+    need_root("staging")
+    recover()
+    only = [word.strip().lower() for word in (args.only or "").split(",") if word.strip()]
+    manifest, out_dir = prepared(args.pack)
+    todo = survey(manifest, only)
+    if not todo:
+        say("Nothing to stage.")
+        return
+    if not shutil.which("fwupdmgr"):
+        raise Problem("fwupdmgr not found; install fwupd first")
+    try:
+        if subprocess.run(["stat", "-f", "-c", "%T", out_dir], stdout=subprocess.PIPE, check=False).stdout.strip() == b"tmpfs":
+            raise Problem(f"{out_dir} is on a tmpfs, and fwupd takes no files from there; prepare the pack somewhere on disk")
+    except FileNotFoundError:
+        pass
+    for entry in todo:
+        if sha256_file(os.path.join(out_dir, entry["cab"])) != entry["cab_sha256"]:
+            raise Problem(f"{entry['cab']} changed since it was built; remove {out_dir} and run this again")
+    blocked = sorted({entry["blocked"] for entry in todo if entry["blocked"]})
+    if on_ac_power() is False or "the charger is not connected" in blocked:
+        raise Problem("connect the charger first: fwupd stages firmware only on AC power, and the firmware flashes only on AC power")
+    if blocked:
+        raise Problem(f"fwupd will not stage now: {'; '.join(blocked)}")
+    trusted = daemon_only_trusted()
+    say(f"To stage: {', '.join(e['name'] + ' ' + (e['driver_version'] or hex(e['version'])) for e in todo)}")
+    say()
+    if trusted is False:
+        say(f"fwupd's signature check is already off on this machine (OnlyTrusted=false in {FWUPD_CONF}); it is left as it is.")
+    else:
+        say("WARNING: this needs fwupd's signature check switched off for a moment.")
+        say("  fwupd installs only firmware archives signed for the Linux firmware service (LVFS). Microsoft does")
+        say("  not publish Surface firmware there, so these archives are unsigned and fwupd refuses them.")
+        say(f"  This program will now set OnlyTrusted=false in {FWUPD_CONF}, stage the capsule(s), put the")
+        say("  file back as it was, and check that fwupd reports its signature check as on again. For those few")
+        say("  seconds fwupd would also take any other unsigned firmware archive an administrator hands it.")
+        say("  The capsules are Microsoft's own files from the pack, unmodified. The laptop's firmware checks")
+        say("  Microsoft's signature on each of them before it flashes, whatever fwupd is set to.")
+    say("Nothing is flashed now. The firmware flashes at the next reboot; the charger must be connected then,")
+    say("and the machine must not be switched off while it does.")
+    status, output = run(["lsblk", "-no", "FSTYPE"], timeout=20)
+    if status == 0 and "crypto_LUKS" in output:
+        say("This system has an encrypted disk. If it unlocks by itself through the TPM, it may ask for the")
+        say("passphrase or recovery key once after a firmware update: have it to hand.")
+    try:
+        answer = input("Continue? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        say("Nothing was changed.")
+        return
+    say()
+    results, interrupted, failure, restored = [], None, None, None
+    with StagingLock():
+        handlers = {}
+
+        def interrupt(number, _frame):
+            raise Interrupted(signal.Signals(number).name)
+
+        try:
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                handlers[number] = signal.signal(number, interrupt)
+            if trusted is not False:
+                signature_check_off()
+                if settle(False) is False:
+                    raise Problem(f"fwupd still reports its signature check as on with OnlyTrusted=false in {FWUPD_CONF}; "
+                                  "another configuration file may override it. Nothing was staged.")
+                say("fwupd's signature check is off.")
+            for entry in todo:
+                say(f"== Staging {entry['name']} {entry['driver_version']}  ({entry['cab']})")
+                status = subprocess.call(["fwupdmgr", "local-install", "--no-reboot-check", os.path.join(out_dir, entry["cab"])])
+                results.append((entry, status))
+        except Interrupted as stop:
+            interrupted = stop
+        except (Problem, OSError) as problem:
+            failure = problem
+        finally:
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(number, signal.SIG_IGN)       # putting it back is not to be interrupted
+            try:
+                restored = signature_check_restore()
+            except OSError as error:
+                restored = error
+            finally:
+                for number, handler in handlers.items():
+                    signal.signal(number, handler)
+    say()
+    staged, statuses, done = staged_guids(), {entry["guid"]: status for entry, status in results}, []
+    for entry in todo:
+        status = statuses.get(entry["guid"])
+        if entry["guid"] in staged if staged is not None else status == 0:
+            done.append(entry)
+            say(f"Staged: {entry['name']} {entry['driver_version']}")
+        elif status == 0:
+            say(f"NOT STAGED: {entry['name']}: fwupd accepted it, but it is no longer waiting for the reboot")
+        elif status is None:
+            say(f"Not staged: {entry['name']} (not attempted)")
+        else:
+            say(f"NOT STAGED: {entry['name']}: fwupd refused it (its message is above)")
+    report_restore(restored)
+    if interrupted:
+        raise Problem(f"interrupted ({interrupted})")
+    if failure:
+        raise Problem(str(failure))
+    if done:
+        say()
+        say(f"{len(done)} capsule(s) staged; nothing is flashed yet. Connect the charger and reboot:  systemctl reboot")
+        say("The firmware flashes during that boot and restarts the machine by itself. Do not switch it off meanwhile.")
+        say(f"Afterwards, to see what the firmware made of it:  sudo {sys.argv[0]} check {args.pack}")
+    if len(done) != len(todo):
+        raise Problem(f"{len(todo) - len(done)} of {len(todo)} update(s) were not staged")
+
+
+def cmd_status(_args):
+    recover(quiet=True)
+    trusted = daemon_only_trusted()
+    say("fwupd's signature check: " + {True: "on", False: f"OFF (OnlyTrusted=false in {FWUPD_CONF})", None: "fwupd could not be asked"}[trusted])
+    names = {guid: device["name"] for guid, device in (fwupd_devices() or {}).items()}
+    staged = staged_guids()
+    for guid in sorted(staged):
+        say(f"Staged for the next reboot: {guid}  {names.get(guid, '')}")
+    if not staged:
+        say("Nothing is staged for the next reboot.")
+    esrt = read_esrt()
+    if esrt is None:
+        say(f"What the firmware made of the last attempts: sudo {sys.argv[0]} status")
+        return
+    say(machine_line())
+    for guid, have in sorted(esrt.items()):
+        line = f"  {guid}  installed 0x{have['installed']:08x}"
+        if have["last_version"]:
+            line += f"   last attempt 0x{have['last_version']:08x}: {LAST_ATTEMPT.get(have['last_status'], 'status %d' % have['last_status'])}"
+        say(f"{line}   {names.get(guid, '')}".rstrip())
+
+
+def cmd_restore(_args):
+    need_root("this")
+    with StagingLock():
+        try:
+            result = signature_check_restore()
+        except OSError as error:
+            result = error
+    if result is not None:
+        report_restore(result)
+    elif daemon_only_trusted() is False:
+        say(f"fwupd's signature check is off, but not by this program: OnlyTrusted=false is in {FWUPD_CONF}. Left alone.")
+    else:
+        say("Nothing to put back: fwupd's signature check is on.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="sl7-firmware", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command")
+    for name, function in (("check", cmd_check), ("stage", cmd_stage)):
+        sub = commands.add_parser(name)
+        sub.add_argument("pack", metavar="PACK.msi")
+        sub.set_defaults(function=function)
+        if name == "stage":
+            sub.add_argument("--only", metavar="WORDS", help="comma-separated: only components whose name, file or GUID contains one of them")
+    sub = commands.add_parser("prepare")
+    sub.add_argument("pack", metavar="PACK.msi")
+    sub.add_argument("dir", nargs="?")
+    sub.add_argument("--quiet", action="store_true")
+    sub.set_defaults(function=cmd_prepare)
+    commands.add_parser("status").set_defaults(function=cmd_status)
+    commands.add_parser("restore").set_defaults(function=cmd_restore)
+    args = parser.parse_args(argv)
+    if not args.command:
+        say(__doc__.strip())
+        return 2
+    try:
+        args.function(args)
+    except (Problem, OSError) as problem:
+        say(f"error: {problem}")
+        return 1
+    except struct.error as problem:
+        say(f"error: the pack is damaged ({problem}); download it again")
+        return 1
+    except KeyboardInterrupt:
+        say()
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

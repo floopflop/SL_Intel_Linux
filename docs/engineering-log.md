@@ -2002,3 +2002,144 @@ changes of tuning values that say nothing about the click, as intended. No warni
 since its start, and no touch device made again. The settings file holds what was left changed
 (HapticIntensity = 80). The user asked for the commit after that; no verdict on the look was given.
 Still not checked: a camera change with its restart, the volume curve moved from the window.
+
+## 2026-12-16: firmware updates from Microsoft's driver pack through fwupd (`sl7-firmware`)
+
+Start: a folder of fwupd archives made on another machine from the driver pack 26.114.42377.0, with a
+staging script. Here its dry run showed two updates (System Aggregator 0x0b00678b to 0x0b012d8b, UEFI
+0x12006a8f to 0x1200708f, the other nine components up to date) and fwupd 2.1.10 refused the first one:
+"firmware or metadata signature missing or not trusted; set OnlyTrusted=false in /etc/fwupd/fwupd.conf".
+
+Why: the archives hold the capsule and a `firmware.metainfo.xml` and nothing else. fwupd wants its own
+signature file in the archive, made with a key in `/etc/pki/fwupd` (the two LVFS certificates here). The
+pack has signatures, but of another kind: 119 Windows catalogs (`.cat`), one per driver package, signed
+by "Microsoft Windows Hardware Compatibility Publisher". fwupd does not read catalogs, would not trust
+that signer, and the metainfo is ours in any case, which no signature of Microsoft's can cover. So the
+pack cannot make fwupd trust the archive, and the only way through fwupd is `OnlyTrusted=false`.
+What the catalog is good for: `SurfaceSAM.cat` contains the SHA-256 and the SHA-1 of the capsule, so
+"this is the file Microsoft's package lists" can be checked.
+
+What fwupd 2.1.10 does, read in its source at that tag (through a helper that quoted the lines; not run):
+- `fu_engine_check_trust` refuses when OnlyTrusted is set and the release lacks the trusted-payload or
+  the trusted-metadata flag. The daemon calls it after the GUID match and the version check, so a
+  machine without the device never gets that far, which is why the folder looked fine where it was made.
+- OnlyTrusted is "intentionally NOT writable at runtime" through `fwupdmgr modify-config`. The daemon
+  watches its configuration file and reloads it; its D-Bus property `OnlyTrusted` returns the same
+  value the check reads (`busctl --system get-property org.freedesktop.fwupd / org.freedesktop.fwupd
+  OnlyTrusted`, readable without root: "b true" here).
+- A capsule whose first 16 bytes are the FMP capsule GUID (6dcbd5ed-...) is written to the ESP as it
+  is; anything else that does not start with the ESRT GUID gets a made-up header in front. All 18
+  capsules of the pack are FMP capsules (header 0x20 or 0x1c bytes, one payload, addressed to the ESRT
+  GUID of their `.inf`), and the header's size field equals the file size.
+- Staging writes `EFI/<os>/fw/fwupd-<guid>.cap`, the variable `fwupd-<guid>-<n>` under
+  0abba7dc-e516-4167-bbf5-4d9d1c739416 and BootNext. A daemon restart before the reboot leaves them:
+  the clean-up runs only when the boot time in the history differs from the current one ("service
+  restarted, but no reboot has taken place"). Several capsules may wait for one reboot unless the
+  hardware has the `no-coalesce` flag.
+- The ESRT devices have the version format "number" (fwupd shows 184575883), and a bare number as the
+  release version fails here with "->convert_version not implemented" (seen with `fwupdmgr
+  get-details`). A dotted string is taken as it stands, so the metainfo says `<number>.0`. fwupd then
+  still refuses a lower number; an equal one it would take, so "newer than installed" is this
+  program's own comparison of the raw ESRT numbers.
+- Without the charger fwupd marks every capsule device `updatable-hidden` with the problem
+  `require-ac-power` (seen: the charger was unplugged in the middle of this).
+
+`firmware/sl7-firmware` (Python, standard library; needs `7z`, `fwupdtool`, `fwupdmgr`):
+- The pack is read directly. An `.msi` is a compound file with database tables and cabinets; the
+  program reads the container, the string table and the tables File, Component, Directory and Media
+  itself, so it knows every file's name and directory, and uses 7-Zip only to take files out of the
+  cabinets (LZX), where they are stored under their File keys. First all `.inf` files (119), then the
+  capsules and catalogs the firmware ones name.
+- A firmware package is an `.inf` with FirmwareId, FirmwareVersion and FirmwareFilename in one AddReg
+  section; `SurfaceUEFI.inf` has two (two board variants). `SurfaceNullCapsule.inf` only names
+  components (no file) and is passed over. Name from the model line with `UEFI\RES_{guid}`, date and
+  dotted version from DriverVer.
+- A capsule is used only if it is addressed to the GUID of its `.inf` and its digest is in the
+  package's catalog. Otherwise it is left out and `check` says why.
+- One archive per capsule with `fwupdtool build-cabinet`, in `~/.cache/sl7-firmware/<pack>/` with a
+  manifest; made once per pack (11 s), found again by the pack's SHA-256 (0.6 s). Under sudo the
+  unpacking runs as the user who called sudo: the pack is a download, and 7-Zip has no business
+  reading one as root.
+- `check`: ESRT (root) or fwupd's device list (anyone) against the manifest; `stage`: the same, then
+  the warning, the question, and for each newer capsule `fwupdmgr local-install --no-reboot-check`.
+- The switch. Before `fwupd.conf` is touched, a note and a root-only copy of the file go to
+  `/var/lib/sl7-firmware`. The file is replaced in one step (new file with the old one's owner, mode
+  and SELinux label, renamed over it), so fwupd and a power cut see one version or the other. Then the
+  running fwupd is asked until it reports the check as off; if it has not followed after 4 s it is
+  restarted. Signals (INT, TERM, HUP) during staging end in the same `finally` as everything else, and
+  are held off while the file is put back. Putting back: the copy, if the file is still what we wrote;
+  otherwise only our line is undone. Then fwupd is asked until it reports the check as on. A note that
+  is still there at the next start means a run was cut off: root puts it back first, a user is told.
+  An `OnlyTrusted=false` that was there before is the administrator's and stays.
+- What counts as staged is the EFI variable, looked at after the check is back on, not fwupdmgr's
+  exit status.
+
+Checked:
+- The 18 archives against the folder made by hand on the other machine: same GUIDs, ESRT versions,
+  capsule SHA-256, dates, driver versions and names, 18 of 18.
+- `fwupdmgr get-details` (no root) on the archives in the cache: System Aggregator and UEFI `_1` each
+  match their device with no error and release 184626571.0 and 302018703.0; UEFI `_0` has no device
+  here.
+- `check` and `status` on this machine without root: 11 components, two updates, and "fwupd will not
+  stage it now: the charger is not connected" after the charger was unplugged.
+- `firmware/tests/check.py`, 125 checks with the pack: the parsers; a truncated pack and a file that
+  is no `.msi` (messages, no traceback; the first run of this found a traceback); and whole runs
+  against a stand-in for fwupd and the machine: both kinds of daemon (follows its file, needs a
+  restart), a refusal, a daemon that does not follow, fwupd that cannot be asked, the administrator's
+  own setting, a file edited meanwhile, a file that cannot be put back, the three signals, signals
+  during the way back, SIGKILL followed by `status`, `check`, `restore` or `stage`, the lost copy, two
+  runs at once, no charger, an archive changed after it was built, fwupd saying yes with nothing
+  staged, a restart that drops what was staged, `--only`.
+- Whether those checks would notice: the program broken in 20 places, one at a time (the file not put
+  back, signals not caught, a daemon that does not follow ignored, the mode of fwupd.conf lost, the
+  lock, the question skipped, a capsule for another component accepted, ...): the checks failed for
+  all 20. The first pass let four through; the checks for those were added.
+Not checked, because it needs root, the charger and a reboot, which are the user's: `stage` on the real
+fwupd (the step from sudo down to the user for unpacking, the real daemon following its file, the two
+capsules being taken), and the flash itself. Nothing was staged or flashed by me, and
+`/etc/fwupd/fwupd.conf` was not touched. Other packs and other Surface models: none tried.
+The folder made on the other machine (`~/SurfaceLaptop7-Intel-firmware-26.114.42377.0`) is left as it is.
+
+## 2026-12-16 later: the first real updates; fwupd wants the bare number; the touch firmware offered again
+
+On the machine (the user ran it; from fwupd's history and the journal): `stage` at 09:45 staged the System
+Aggregator and UEFI capsules, the reboot flashed both (BIOS 18.112.143, System Aggregator 0x0b012d8b). The
+`check` after that reboot offered a third one, Surface Touch 6.8.3.15 (e4f2414d-..., 0x0608030f), which was
+staged at 09:52 and flashed at the next reboot. Now all 11 components are up to date, fwupd's signature
+check is on and nothing is staged.
+
+The touch firmware was not newer: 0x0608030f is what the ESRT had for it before the first round. fwupd's
+history has the device at version 0 when it was staged, so after the first flash the firmware reported
+no version for it, and against 0 the pack's capsule counted as an update. The touchscreen itself
+(MSHW0554, 04F3:4384) was found by the kernel in that boot as in every other. After the second flash the
+ESRT says 0x0608030f again.
+Not known: which of the two updates did it (both were flashed in one reboot; UEFI builds the table), and
+whether the firmware drops the number on purpose so that the capsule is sent again or lost its record of
+it. There is one observation. The number is the firmware's own and nothing on the Linux side writes it;
+the EFI variables visible from here have nothing for it (the only Surface or capsule names are
+`SurfaceSmbiosType03SkuNumber` and `CapsuleMax`). So there is nothing to repair from here: sending the
+capsule again is what puts the number back. The next UEFI update will show whether it happens every time.
+
+fwupd's history marks all three updates as failed: "failed to run update on reboot: expected 184626571.0
+and got 184626571" (and the same for 302018703 and 101188367). The firmware took them; the label is from
+the `.0` this program put behind the version, and the conclusion in the entry above that a bare number
+does not work was wrong:
+- "->convert_version not implemented" came from `fwupdmgr get-details`. That command loads the release
+  against a generic copy of the device (`fu_engine_get_result_from_component`: `fu_device_new` and
+  `fu_device_incorporate`), which has no conversion. Installing uses the real capsule device, whose
+  `convert_version` is `fu_version_from_uint32(raw, format)`: for the format "number" the decimal number.
+- After the reboot fwupd compares the device's version with the release version of its history
+  (`fu_version_compare(...) == 0`). "184626571" against "184626571.0" is not equal; hence "failed".
+- A way to see what the install path does without installing: as a normal user and with OnlyTrusted on,
+  `fwupdmgr local-install` loads the release and checks the version before it gets to the signature (and
+  before polkit). The System Aggregator archive with the bare number: "Specified firmware is already
+  installed '184626571'". The same with `.0`: it passes the version check and stops at the signature.
+  So with `.0` fwupd would also have taken the installed version as an upgrade; only this program's own
+  comparison stood in the way.
+Changed: the metainfo carries the bare decimal number; the format of the archives is 2, so the cached
+ones were rebuilt. Checked on the real fwupd with that probe, all 18 archives: the 11 for this machine
+are "already installed" with the number fwupd shows for the device (11650497, 65784, 119734533,
+33554433, 184626571, 2147552516, 2703295242, 33557249, 101188367, 117572609, 302018703), the other 7 "No
+supported devices found"; nothing was staged by it. `firmware/tests/check.py` with the pack: 126 checks.
+Not checked: an update through the new archives (there is none to make), so the history line of a real
+update is still to be seen. The three entries in fwupd's history keep their label.
