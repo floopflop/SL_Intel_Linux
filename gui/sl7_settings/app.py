@@ -333,8 +333,12 @@ class SettingsPage(Gtk.Box):
             self.monitors.append(monitor)
 
     def file_changed(self, _monitor, _file, _other, event):
-        if event not in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.RENAMED):
-            return
+        if event in (Gio.FileMonitorEvent.CHANGES_DONE_HINT, Gio.FileMonitorEvent.CREATED, Gio.FileMonitorEvent.RENAMED):
+            self.reload_if_changed()
+
+    def reload_if_changed(self):
+        """Takes over what somebody else wrote into the backend's files, widgets included. Not while a change
+        made here is waiting to be saved: that one is the newer, and loading would throw it away."""
         if self.save_timer or not self.backend.changed_elsewhere():
             return
         self.backend.load()
@@ -380,9 +384,10 @@ class StatusPage(Adw.PreferencesPage):
         for row in self.rows:
             self.now.remove(row)
         self.rows = []
-        for backend in self.backends.values():
-            if backend.changed_elsewhere():
-                backend.load()
+        # through the pages: a backend that is loaded behind its page's back leaves the widgets with the old
+        # values, and one that is loaded while a change waits to be saved loses that change
+        for page in self.window.pages.values():
+            page.reload_if_changed()
         for title, text, good in status.facts(self.backends):
             row = Adw.ActionRow(title=title, subtitle=text, subtitle_selectable=True)
             icon = {True: "object-select-symbolic", False: "dialog-warning-symbolic", None: "list-remove-symbolic"}[good]

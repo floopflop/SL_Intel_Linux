@@ -3,7 +3,19 @@
 # Actions are fixed; arguments are validated.
 set -euo pipefail
 KO=${KO:-}   # optional: path to an out-of-tree ov02c10.ko for the reload subcommand
-BUS=3; ADDR=0x36
+ADDR=0x36
+SENSOR=/sys/bus/i2c/devices/i2c-OVTI02C1:00
+# The I2C bus the sensor is on, read from the sensor's own node. Adapters are numbered in the order in
+# which their drivers register (here the four DesignWare ones come first and the sensor is on i2c-3, but
+# the graphics driver brings nine of its own), and the transfers below are forced: on another bus they
+# would reach whatever answers there, a monitor's EDID EEPROM at 0x50 for one.
+sensor_bus() {
+  local node bus
+  [ -e "$SENSOR" ] || { echo "no $SENSOR: the sensor is not known to the kernel, so its I2C bus cannot be told" >&2; return 1; }
+  node=$(readlink -f "$SENSOR"); bus=$(basename "$(dirname "$node")")
+  [[ "$bus" =~ ^i2c-[0-9]+$ ]] || { echo "$node is not below an I2C adapter: cannot tell the sensor's bus" >&2; return 1; }
+  echo "${bus#i2c-}"
+}
 usage() { echo "camdbg reload [param=value ...] | unload | i2cget REG | i2cset REG VAL | eeprom [N] | klog [N] | dyndbg on|off | status"; exit 1; }
 hex16() { [[ "$1" =~ ^0x[0-9a-fA-F]{1,4}$ ]] || { echo "bad register $1"; exit 1; }; }
 hex8()  { [[ "$1" =~ ^0x[0-9a-fA-F]{1,2}$ ]] || { echo "bad value $1"; exit 1; }; }
@@ -26,17 +38,18 @@ case "${1:-}" in
     echo "params: $(for f in /sys/module/ov02c10/parameters/*; do echo -n "$(basename $f)=$(cat $f) "; done)" ;;
   unload) modprobe -r ov02c10 ;;
   i2cget)
-    hex16 "$2"; r=$2
+    hex16 "$2"; r=$2; BUS=$(sensor_bus)
     i2ctransfer -f -y $BUS w2@$ADDR $((r>>8)) $((r&0xff)) r1@$ADDR ;;
   i2cset)
-    hex16 "$2"; hex8 "$3"; r=$2
+    hex16 "$2"; hex8 "$3"; r=$2; BUS=$(sensor_bus)
     i2ctransfer -f -y $BUS w3@$ADDR $((r>>8)) $((r&0xff)) "$3" ;;
   eeprom)
     # dump the camera module EEPROM at 0x50 (ACPI _CRS lists it next to the sensor).
     # Try 16-bit addressing (24C32+) first; falls back to 8-bit (24C02..24C16).
     n=${2:-256}; [[ "$n" =~ ^[0-9]+$ ]] || exit 1
+    BUS=$(sensor_bus)
     # The module rail is off when the camera idles (runtime PM); hold the sensor on.
-    PC=/sys/bus/i2c/devices/i2c-OVTI02C1:00/power/control
+    PC=$SENSOR/power/control
     echo on > $PC; sleep 0.3
     trap 'echo auto > '"$PC" EXIT
     OUT=${OUT:-$(cd "$(dirname "$0")" && pwd)/../eeprom-$(date +%Y%m%d-%H%M%S).txt}
@@ -54,7 +67,8 @@ case "${1:-}" in
     for m in ov02c10 intel_ipu7 intel_ipu7_isys; do echo "module $m $f" > /sys/kernel/debug/dynamic_debug/control 2>/dev/null || true; done ;;
   status)
     echo "ov02c10: $(modinfo -n ov02c10) loaded=$(lsmod | grep -c '^ov02c10 ')"
-    cat /sys/bus/i2c/devices/i2c-OVTI02C1:00/power/runtime_status 2>/dev/null
+    echo "sensor: I2C bus $(sensor_bus 2>/dev/null || echo unknown), address $ADDR"
+    cat "$SENSOR/power/runtime_status" 2>/dev/null
     ls -la /dev/v4l-subdev4 2>/dev/null ;;
   *) usage ;;
 esac

@@ -144,8 +144,15 @@ def drive(window):
         window.stack.set_visible_child_name("touchpad")
         put, button = pad.widgets["ClickForce"]
         check(not button.get_sensitive(), "click weight at its default: no reset button")
+        # the first change of the session, and the Status page opened before it is saved: opening it looks
+        # for changes by others, and must not take the file as it was for one
         put(125)
+        window.stack.set_visible_child_name("status")
         yield 400
+        check("ClickForce = 125" in read(OWN) and pad.backend.value("ClickForce") == 125
+              and any("125 g" in row.get_subtitle() for row in window.status.rows),
+              "the first change, with the Status page opened before it was saved: 125 g is written and shown, not lost")
+        window.stack.set_visible_child_name("touchpad")
         check("ClickForce = 125" in read(OWN) and button.get_sensitive() and "110 g" in button.get_tooltip_text(),
               "moving the click weight slider to 125 g writes it and offers to go back to 110 g")
         button.emit("clicked")
@@ -162,10 +169,21 @@ def drive(window):
               "a number field, a switch and a threshold are written; the deactivation threshold came down with the activation threshold")
 
         # --- sl7-touchpad writes the same file while the window is open
+        as_saved = open(OWN, "rb").read()
         subprocess.run([sys.executable, "-I", os.path.join(REPO, "tools/sl7-touchpad"), "click", "firm"], capture_output=True, env=dict(os.environ))
         yield 800
         check(pad.backend.value("ClickForce") == 190 and "FilterBeta = 0.8" in read(OWN),
               "sl7-touchpad click firm in a terminal: the window shows 190 g, and the tool kept the window's values")
+        # ... and the file goes back to exactly what the window had saved: that is a change too
+        with open(OWN, "wb") as f:
+            f.write(as_saved)
+        yield 800
+        check(pad.backend.value("ClickForce") == 110 and not pad.widgets["ClickForce"][1].get_sensitive(),
+              "the file put back byte for byte to what the window last saved: the window shows 110 g again, not 190")
+        pad.widgets["FilterBeta"][0](0.7)
+        yield 400
+        check("ClickForce" not in read(OWN) and "FilterBeta = 0.7" in read(OWN),
+              "and the next change in the window does not write the 190 g back")
         for expander in pad.expanders:
             expander.set_expanded(True)
         yield 500

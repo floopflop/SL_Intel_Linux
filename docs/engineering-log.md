@@ -2466,3 +2466,108 @@ With the real things:
 
 Not tested: the script under DKMS as root, and a real outage. DKMS runs its own copy in
 `/usr/src/surface-laptop-7-intel-1.0`, which is the old script until `sudo ./install.sh kernel` has run.
+
+## 2026-12-18 afternoon: a second review of the whole repository; twelve findings, all fixed
+
+Request: "review the codebase for this project", then "Fix everything you found in the review". The review
+(one pass over the repository at 1bea07d) gave twelve findings, all in code paths that run rarely: a failed
+build, an interrupted run, another distribution, the next Fedora. Each fix below was checked against the
+code as it was, so that the test shows the failure first.
+
+1. **A package built on the previous Fedora counted as up to date** (`libcamera/fedora-rpm.sh`,
+   `vte/fedora-rpm.sh`). "Already built" was `libcamera-0.7.2-$FREL.sl7.*`: the release tag was cut off, and
+   Fedora's source release number is often the same on two releases. Now the name with this release's
+   `%{?dist}` is looked for, and the same name is what a build has to produce. With stand-ins for dnf and
+   rpm: on a pretended Fedora 46 with only the fc45 packages, before "up to date", now a build is asked
+   for (exit 10 of `--check`); with the fc46 package there, up to date. For real: libcamera says up to
+   date. (`vte --check` asks for a build, and did before: Fedora has moved to vte291 0.84.3, the patched
+   one here is 0.84.1.)
+2. **`install.sh kernel` took working modules away before it built** (line 163). dkms rebuilds a changed
+   tree of the same version only after `dkms remove --all`, and a build that then fails left every kernel
+   with the distribution's modules. Now the installed modules of every kernel are copied aside first
+   (`save_modules`, from where `modinfo -n` finds them) and put back for each kernel that does not get new
+   ones (`put_modules_back`), also from an EXIT trap when the script ends early, followed by a new
+   initramfs. A kernel without headers, which is never rebuilt, used to lose its modules at every run and
+   keeps them now. `uninstall.sh` removes such copies too. Sandbox with stand-ins for dkms, modinfo,
+   depmod and dracut, three kernels, one without headers:
+
+   | Case | Before | Now |
+   |---|---|---|
+   | every build works | no-headers kernel: no modules | it keeps its old ones |
+   | the running kernel's build fails | running kernel: no modules | old ones back, new initramfs |
+   | every build fails | no kernel has modules | all three have their old ones |
+   | `dkms add` fails, script ends | no kernel has modules | all three have their old ones |
+   | Ctrl-C in the second build | second and third: no modules | both have their old ones |
+
+3. **An interrupted `sl7-firmware` prepare locked its cache directory** (`firmware/sl7-firmware`). The
+   archives were built straight into the directory, the manifest came last and the work directory was
+   removed in `finally`: after a failure or Ctrl-C at the second archive the directory held archives and
+   nothing that marked them as this program's, and every later run refused it. Now everything is made in
+   the work directory and moved in at the end, manifest last, and what was already moved is taken back
+   when the move is interrupted. The rule "somebody's files are refused and left alone" is unchanged (a
+   test of it exists, and my first idea, accepting a directory of .cab files, would have broken it); its
+   message now says what to do with a directory an older version left. New checks: nine without a pack
+   (`prepare_files`: failure and interrupt at an archive, errors while moving, at the manifest; with the
+   old tool they fail), four with the real pack and a `fwupdtool` that fails or interrupts at the second
+   archive. 124 checks without a pack, 139 with `SurfaceLaptop7withIntel_Win11_26100_26.114.42377.0.msi`.
+4. **The settings window kept and wrote back stale touchpad values** (`gui/sl7_settings/touchpad.py`).
+   "Changed elsewhere" compared the file with what the window last wrote, not with what it last read. So
+   a file that `sl7-touchpad` changed and changed back looked unchanged with the values in between
+   loaded, and before the first save every file looked changed, so that opening the Status page within
+   150 ms of the first change reloaded the file over it. Now the bytes read in `load()` are what is
+   compared. The Status page no longer loads a backend behind its page's back: it asks the pages
+   (`reload_if_changed`), which refresh their widgets and never load while a change waits to be saved.
+   Two new checks in `test_model.py`, three in `smoke.py` (through the real window); all five fail on the
+   code as it was. 35 and 18 checks pass.
+5. **A libcamera whose patch did not apply was built and installed** (`libcamera/source-build.sh`).
+   `patch ... && touch` hid the failure from `set -e`. Now a failing patch ends the script and removes the
+   tree, and a missing `patch` program is said at the start.
+6. **A source download that broke off was never repaired** (same script). `tar` made the directory with
+   the first file, and its presence was the test. Now it is unpacked aside and moved when whole. With a
+   stand-in download cut off half way (3003 files): before, 1292 files for good and meson run on them;
+   now nothing is left and the next run fetches all of it. With sources in which the patch does not
+   apply: before, meson ran on the unpatched tree; now the tree is removed and the next run is patched.
+7. **Debian's kernel version gave the wrong sources** (`kernel/fetch-sources.sh`). `7.2.9+deb14-amd64` was
+   cut at the first `-` only, its patch level was no number and silently became 0: v7.2 for a 7.2.9
+   kernel. Now series and patch level are the numbers the version starts with, whatever follows
+   (`7.2.9+deb14`, `7.2.9_1`, `7.2.9.1`), and a version without them ends the script unless `KERNEL_TAG`
+   names the tag. For the running kernel the script still gives the tree it gave. Not solved by this, and
+   not in the review: a distribution whose version string does not carry the patch level at all.
+8. **`install.sh all` ended at the first step that ended.** `iptsd`, `libcamera` and `gui` now run through
+   `step`, in a subshell with errexit of its own (as the left side of `||` they would run with errexit
+   off). A step that fails is named in the closing lines, the others run, and the lines about the Secure
+   Boot key and the status are printed. With stand-in steps: a step that exits, and one whose command
+   fails, stop there and only there; exit status 1.
+9. **libinput's one quirks file was overwritten, and deleted on uninstall.** `tools/quirks-section.py`
+   puts the repository's section between two marker lines and keeps every other line; `remove` takes the
+   block out and deletes the file only when nothing else is in it. A file from before the markers is
+   recognised by its section name. 14 checks (other people's sections before and behind ours, repeated
+   runs, a deleted end marker, the old file), each result read by `libinput quirks validate`.
+10. **The tuning file could land in the current directory** (`install.sh`, source builds). `dirname ""` is
+    `.`, so the default never applied. Now the place is taken from the stage (whatever its prefix), else
+    from an installed libcamera, else the usual one, and the line that reports it prints what was used.
+    Four layouts: before `./ov02c10.yaml` in three of them. sl7-settings only looks in /usr and
+    /usr/local, so with another prefix its camera page still says "not installed".
+11. **A read of the loader cache could end the script** (`install.sh`, source builds). awk left at the
+    first match; under pipefail the writer's SIGPIPE ended the script between the library and the tuning.
+    The awk no longer leaves early. With a 380 KB cache written in pieces: before 50 of 50 runs ended
+    there with status 141, now none. (A first attempt with `cat` as the writer showed nothing: it hands
+    a file of that size to the pipe in one go.)
+12. **`camdbg` used I2C bus 3 whatever bus the sensor is on.** The bus is now read from the sensor's own
+    node (`i2c-OVTI02C1:00` is below `i2c-3` here), and without the node the transfers are refused. With a
+    stand-in for `i2ctransfer`: bus 3 here, bus 7 in a tree where the sensor is there, an error without
+    the node, and for `eeprom` before the sensor's power control is touched.
+
+Not checked: anything as root on this machine (the kernel step under real dkms, `install.sh all`, the
+quirks file in /etc), another distribution, a Fedora release upgrade. This machine's
+`/etc/libinput/local-overrides.quirks` is the old unmarked file; the next `install.sh iptsd`, `configs` or
+`kernel` puts the markers around it. DKMS builds with its own copy of `fetch-sources.sh` in /usr/src until
+`sudo ./install.sh kernel` has run.
+
+Asked the same afternoon: "Should we abandon the patched VTE now? Do we still need it?" Not yet. Upstream
+closed vte#2720 on 2026-12-05 with the same change as the patch here (commit "widget: Make smooth scrolling
+slower", 332fe1c2 on master and abe46ac2 on the vte-0-84 branch, read through GitLab's API). The 0.84.3
+tag is from 2026-12-04: Fedora's `vte291-0.84.3-1.fc45` source package has a `src/widget.cc` that is
+identical to 0.84.1's, without the fix, and the patch applies to it unchanged (`patch --dry-run`; not
+built). So the patch goes when Fedora ships a release made from the branch after that commit. Decision
+(user): stay as is, on the locked patched 0.84.1, and do not rebuild on 0.84.3.

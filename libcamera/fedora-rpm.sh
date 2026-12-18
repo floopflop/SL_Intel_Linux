@@ -16,11 +16,16 @@ echo "== downloading the libcamera source package =="
 SRPM=$(ls "$T"/libcamera-*.src.rpm)
 VER=$(rpm -qp --qf '%{VERSION}' "$SRPM"); FREL=$(rpm -qp --qf '%{RELEASE}' "$SRPM" | sed 's/\.fc[0-9]*$//')
 [ "$VER" = 0.7.2 ] || { echo "Fedora ships libcamera $VER; the patch is for 0.7.2 only."; exit 1; }
-# Nothing to do when this source release was already built with this patch. The copy of the patch in
-# SOURCES is the record of what was built: it is made right before a build, so a package that is newer
-# than a copy with the same content came out of it. (File times of the repository do not say: a git
-# checkout changes them.)
-HAVE=$(ls -t "$W"/RPMS/x86_64/libcamera-0.7.2-"$FREL"."$REL".*.x86_64.rpm 2>/dev/null | head -1) || true
+# Nothing to do when this source release was already built with this patch, on this Fedora release. The
+# copy of the patch in SOURCES is the record of what was built: it is made right before a build, so a
+# package that is newer than a copy with the same content came out of it. (File times of the repository do
+# not say: a git checkout changes them.)
+# The release tag (.fc45) is part of the name that is looked for. Fedora's source release number alone
+# is often the same on two releases, and the package built on the previous one, linked against its
+# libraries, would be taken for this one's: "up to date" after every release upgrade.
+DIST=$(rpm -E '%{?dist}')
+BUILT=$W/RPMS/x86_64/libcamera-0.7.2-$FREL.$REL$DIST.x86_64.rpm     # what the spec's Release line below makes
+HAVE=; if [ -f "$BUILT" ]; then HAVE=$BUILT; fi
 if [ -z "${FORCE:-}" ] && [ -n "$HAVE" ] && cmp -s "$D/libcamera-0.7.2-sl7.patch" "$W/SOURCES/libcamera-0.7.2-sl7.patch" && [ "$HAVE" -nt "$W/SOURCES/libcamera-0.7.2-sl7.patch" ]; then
   echo "up to date: $(basename "$HAVE")"; basename "$HAVE" > "$W/libcamera-sl7.built"; rm -rf "$T"; exit 0
 fi
@@ -45,5 +50,6 @@ echo "== building (several minutes) =="
 rpmbuild --define "_topdir $W" -ba --nocheck "$SPEC" > "$W/build-sl7.log" 2>&1 || { tail -30 "$W/build-sl7.log"; echo "RPM BUILD FAILED"; exit 1; }
 ls "$W"/RPMS/x86_64/libcamera-0.7.2-"$FREL"."$REL"*.rpm | sed 's|.*/||'
 echo "RPMs in $W/RPMS/x86_64 -> sudo $D/../install.sh libcamera"
-ls -t "$W"/RPMS/x86_64/libcamera-0.7.2-*."$REL".*.x86_64.rpm | head -1 | xargs basename > "$W/libcamera-sl7.built"   # what install.sh installs
+[ -f "$BUILT" ] || { echo "the build ended without $(basename "$BUILT"): see $W/build-sl7.log"; exit 1; }
+basename "$BUILT" > "$W/libcamera-sl7.built"   # what install.sh installs
 rm -rf "$T"

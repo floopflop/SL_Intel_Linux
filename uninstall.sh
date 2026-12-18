@@ -9,10 +9,14 @@ command -v dkms >/dev/null && dkms remove -m $NAME -v $VER --all 2>/dev/null; rm
 # still names the deleted files keeps that kernel from loading the distribution's modules instead
 for k in /lib/modules/*; do
   [ -d "$k/updates" ] || [ -d "$k/extra" ] || continue
-  rm -f "$k"/updates/{surface_aggregator_registry,ov02c10,snd-soc-sdw-utils,intel-ipu7-isys}.ko
+  # also copies that dkms does not know: manual installs in updates/, and modules that install.sh put
+  # back into extra/ for a kernel whose new build had failed
+  rm -f "$k"/{updates,extra}/{surface_aggregator_registry,ov02c10,snd-soc-sdw-utils,intel-ipu7-isys}.ko{,.xz,.zst,.gz}
   depmod -a "$(basename "$k")" 2>/dev/null
 done
-(cd "$D/configs" && find . -type f | while read -r f; do rm -f "/${f#./}"; done)
+(cd "$D/configs" && find . -type f ! -path ./etc/libinput/local-overrides.quirks | while read -r f; do rm -f "/${f#./}"; done)
+# libinput's one file of local quirks may hold other people's sections: only this repository's goes, and the file with it when nothing else is in it
+python3 -I "$D/tools/quirks-section.py" remove /etc/libinput/local-overrides.quirks
 rm -f /etc/udev/rules.d/90-surface-sl7-card-reader.rules   # shipped 2026-11-12 to 13, replaced by the sleep hook sl7-card-reader.sh
 # until 2026-12-17 this installer shipped the resume unit and the daemon's earlier base a sleep hook; both come with iptsd now (ninja uninstall below)
 rm -f /etc/systemd/system/iptsd-resume.service /etc/systemd/system/*.target.wants/iptsd-resume.service /usr/lib/systemd/system-sleep/iptsd

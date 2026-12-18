@@ -17,12 +17,33 @@ LIBDIR=${LIBDIR#$PREFIX/}
 mkdir -p "$D/src"
 # a tree that was patched with an older version of the patch is fetched again
 if [ -f "$SRC/.sl7-patched" ] && [ "$D/libcamera-0.7.2-sl7.patch" -nt "$SRC/.sl7-patched" ]; then rm -rf "$SRC"; fi
+command -v patch >/dev/null || { echo "the patch program is needed (package: patch)"; exit 1; }
 if [ ! -d "$SRC" ]; then
   echo "== fetching libcamera v0.7.2 =="
-  curl -sfL https://gitlab.freedesktop.org/camera/libcamera/-/archive/v0.7.2/libcamera-v0.7.2.tar.bz2 | tar -xj -C "$D/src"
+  # Unpacked aside and moved into place when it is whole. tar makes the directory with the first file,
+  # so a download that broke off used to leave a tree that every later run took for the sources.
+  FETCH=$D/src/.fetch
+  rm -rf "$FETCH"; mkdir -p "$FETCH"
+  if ! curl -sfL https://gitlab.freedesktop.org/camera/libcamera/-/archive/v0.7.2/libcamera-v0.7.2.tar.bz2 | tar -xj -C "$FETCH" \
+     || [ ! -f "$FETCH/libcamera-v0.7.2/meson.build" ]; then
+    rm -rf "$FETCH"; echo "the download of the libcamera sources did not complete; run this again"; exit 1
+  fi
+  mv "$FETCH/libcamera-v0.7.2" "$SRC"; rmdir "$FETCH"
 fi
 cd "$SRC"
-if [ ! -f .sl7-patched ]; then patch -p1 -s < "$D/libcamera-0.7.2-sl7.patch" && touch .sl7-patched; fi
+# A tree in which the patch does not apply is not built: it would be staged, copied over the system's
+# library by install.sh, and the tuning file that goes with it names algorithms only the patched library
+# has. Such a tree (cut off while it was fetched or patched by an earlier version of this script) is
+# removed, so that the next run starts from a fresh download. -N: no questions about hunks that are
+# already in.
+if [ ! -f .sl7-patched ]; then
+  if ! patch -p1 -s -N < "$D/libcamera-0.7.2-sl7.patch"; then
+    cd "$D"; rm -rf "$SRC"
+    echo "the Surface Laptop 7 patch did not apply to the sources in $SRC; they were removed. Run this again to fetch them afresh."
+    exit 1
+  fi
+  touch .sl7-patched
+fi
 rm -rf build
 meson setup build --prefix="$PREFIX" ${LIBDIR:+--libdir="$LIBDIR"} --buildtype=release \
   -Dpipelines=simple,uvcvideo -Dipas=simple -Dv4l2=enabled -Dgstreamer=enabled -Dcam=enabled \

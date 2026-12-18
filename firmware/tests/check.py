@@ -689,6 +689,126 @@ def runs():
     box.close()
 
 
+def prepare_files():
+    """What prepare() leaves in its directory when it succeeds, fails or is interrupted, with stand-ins for the
+    pack, 7-Zip and fwupdtool: three firmware packages whose archives are built one after the other."""
+    packages = {f"k_inf{i}": {"guid": f"0000000{i}-1111-2222-3333-444444444444", "version": 10 + i, "file": f"Fw{i}.bin", "name": f"Firmware {i}",
+                              "driver_version": f"1.0.{i}", "date": "01/01/2026", "catalog": f"fw{i}.cat"} for i in (1, 2, 3)}
+    files = []
+    for i in (1, 2, 3):
+        files += [{"key": f"k_inf{i}", "name": f"fw{i}.inf", "folder": f"P{i}", "size": 1},
+                  {"key": f"k_bin{i}", "name": f"Fw{i}.bin", "folder": f"P{i}", "size": 1}]
+
+    class Pack:
+        def __init__(self, path):
+            pass
+
+        def files(self):
+            return files
+
+        def cabinets(self, work):
+            return []
+
+    def unpack(sevenz, cabinets, keys, dest):
+        os.makedirs(dest, exist_ok=True)
+        for key in keys:
+            with open(os.path.join(dest, key), "wb") as f:
+                f.write(key.encode())
+
+    state = {"built": 0, "fail_at": 0, "how": None, "replaced": 0, "replace_fails_at": 0}
+
+    def build(cmd, timeout=120):
+        assert cmd[1] == "build-cabinet", cmd
+        state["built"] += 1
+        if state["built"] == state["fail_at"]:
+            if state["how"] == "interrupt":
+                raise KeyboardInterrupt
+            return 1, "stand-in: no archive"
+        with open(cmd[2], "wb") as f:
+            f.write(b"archive of " + os.path.basename(cmd[3]).encode())
+        return 0, ""
+
+    real_replace = os.replace
+
+    def replace(source, target):
+        state["replaced"] += 1
+        if state["replaced"] == state["replace_fails_at"]:
+            raise OSError(28, "stand-in: no space left on device")
+        return real_replace(source, target)
+
+    saved = {name: getattr(tool, name) for name in ("find_7z", "Msi", "extract", "inf_text", "firmware_in_inf", "capsule_fault", "metainfo", "run", "say")}
+    real_which = shutil.which
+    top = scratch("test-prepare-")
+    try:
+        tool.find_7z = lambda: "7z"
+        tool.Msi = Pack
+        tool.extract = unpack
+        tool.inf_text = lambda data: data.decode()
+        tool.firmware_in_inf = lambda text: ([dict(packages[text])], [])
+        tool.capsule_fault = lambda entry, data, catalog: None
+        tool.metainfo = lambda entry, pack: "<component/>"
+        tool.run = build
+        tool.say = lambda text="": None
+        shutil.which = lambda name, *a, **k: "/stand-in/fwupdtool" if name == "fwupdtool" else real_which(name, *a, **k)
+        msi = os.path.join(top, "pack.msi")
+        with open(msi, "wb") as f:
+            f.write(b"a pack")
+        out = os.path.join(top, "out")
+        want = ["Fw1.cab", "Fw2.cab", "Fw3.cab", "manifest.json"]
+
+        def attempt(fail_at=0, how=None, replace_fails_at=0):
+            state.update(built=0, fail_at=fail_at, how=how, replaced=0, replace_fails_at=replace_fails_at)
+            os.replace = replace
+            try:
+                return tool.prepare(msi, out), None
+            except BaseException as e:                # noqa: BLE001  what ends the run is what is looked at
+                return None, e
+            finally:
+                os.replace = real_replace
+
+        manifest, error = attempt()
+        check("prepare: three packages give three archives and the manifest, and nothing else", error is None and manifest is not None
+              and sorted(os.listdir(out)) == want and tool.load_manifest(out) == manifest and tool.archives_intact(out, manifest), f"{error!r} {os.listdir(out)}")
+        with open(msi, "wb") as f:
+            f.write(b"another pack")                     # so that the archives are built again
+        manifest, error = attempt(fail_at=2)
+        check("prepare: fwupdtool fails at the second archive: an error, and the directory is empty", isinstance(error, tool.Problem) and os.listdir(out) == [],
+              f"{error!r} {os.listdir(out)}")
+        manifest, error = attempt()
+        check("prepare: the next run in that directory works", error is None and sorted(os.listdir(out)) == want and tool.archives_intact(out, manifest),
+              f"{error!r} {os.listdir(out)}")
+        with open(msi, "wb") as f:
+            f.write(b"a third pack")
+        manifest, error = attempt(fail_at=3, how="interrupt")
+        check("prepare: interrupted at the third archive: the directory is empty", isinstance(error, KeyboardInterrupt) and os.listdir(out) == [], f"{error!r} {os.listdir(out)}")
+        manifest, error = attempt(replace_fails_at=2)
+        check("prepare: an error while the archives are put into place: those already there are taken back", isinstance(error, OSError) and os.listdir(out) == [],
+              f"{error!r} {os.listdir(out)}")
+        manifest, error = attempt(replace_fails_at=4)
+        check("prepare: an error at the manifest, the last file: the three archives are taken back", isinstance(error, OSError) and os.listdir(out) == [],
+              f"{error!r} {os.listdir(out)}")
+        manifest, error = attempt()
+        check("prepare: and the run after all of that works", error is None and sorted(os.listdir(out)) == want and tool.archives_intact(out, manifest),
+              f"{error!r} {os.listdir(out)}")
+        # what a version of this program that built into the directory left when it was cut off: archives, no manifest
+        os.unlink(os.path.join(out, "manifest.json"))
+        before = sorted(os.listdir(out))
+        manifest, error = attempt()
+        check("prepare: archives without a manifest are refused, left alone, and the message says what to do",
+              isinstance(error, tool.Problem) and "remove the directory" in str(error) and sorted(os.listdir(out)) == before, f"{error!r} {os.listdir(out)}")
+        # a run that was killed leaves its work directory: that is recognised as this program's
+        os.makedirs(os.path.join(out, ".work-killed", "archives"))
+        manifest, error = attempt()
+        check("prepare: with the work directory of a killed run next to them, the directory is taken over", error is None and sorted(os.listdir(out)) == want,
+              f"{error!r} {os.listdir(out)}")
+    finally:
+        for name, value in saved.items():
+            setattr(tool, name, value)
+        shutil.which = real_which
+        os.replace = real_replace
+        shutil.rmtree(top, ignore_errors=True)
+
+
 def real_pack(msi):
     out = scratch("test-pack-")
     try:
@@ -733,6 +853,28 @@ def real_pack(msi):
         again = tool.load_manifest(out)
         check("pack: a damaged archive is rebuilt, a leftover work directory removed", done.returncode == 0 and again is not None and tool.archives_intact(out, again)
               and not os.path.exists(os.path.join(out, ".work-left")), done.stdout.decode())
+        # the real fwupdtool until the second archive, which fails, or interrupts the program that asked for it
+        real_fwupdtool = shutil.which("fwupdtool")
+        with tempfile.TemporaryDirectory() as stand_in:
+            with open(os.path.join(stand_in, "fwupdtool"), "w") as f:
+                f.write('#!/bin/sh\nn=$(cat "$SL7_TEST_COUNT" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$SL7_TEST_COUNT"\n'
+                        'if [ "$n" = 2 ]; then [ "$SL7_TEST_HOW" = interrupt ] && kill -INT $PPID; exit 1; fi\n'
+                        f'exec {real_fwupdtool} "$@"\n')
+            os.chmod(os.path.join(stand_in, "fwupdtool"), 0o755)
+            for how in ("fail", "interrupt"):
+                with open(os.path.join(out, "manifest.json"), "w") as f:
+                    json.dump(dict(again, format=tool.FORMAT - 1), f)          # so that the archives are built again
+                count = os.path.join(stand_in, "count")
+                if os.path.exists(count):
+                    os.unlink(count)
+                env = dict(os.environ, PATH=stand_in + os.pathsep + os.environ["PATH"], SL7_TEST_COUNT=count, SL7_TEST_HOW=how)
+                done = subprocess.run([sys.executable, "-I", "-B", TOOL, "prepare", msi, out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False, env=env)
+                check(f"pack: the second archive cut off ({how}): the run ends with an error and the directory is empty",
+                      done.returncode != 0 and os.listdir(out) == [] and b"Traceback" not in done.stdout, f"{done.returncode} {os.listdir(out)} {done.stdout.decode()[-400:]}")
+                done = subprocess.run([sys.executable, "-I", "-B", TOOL, "prepare", msi, out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+                again = tool.load_manifest(out)
+                check(f"pack: the run after that ({how}) builds everything", done.returncode == 0 and again is not None and tool.archives_intact(out, again)
+                      and sorted(os.listdir(out)) == sorted([c["cab"] for c in again["capsules"]] + ["manifest.json"]), done.stdout.decode()[-400:])
         with tempfile.TemporaryDirectory() as foreign:
             with open(os.path.join(foreign, "mine.cab"), "w") as f:
                 f.write("not yours")
@@ -752,6 +894,7 @@ def real_pack(msi):
 
 if __name__ == "__main__":
     parsers()
+    prepare_files()
     runs()
     if len(sys.argv) > 1:
         real_pack(os.path.abspath(sys.argv[1]))

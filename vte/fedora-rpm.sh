@@ -14,11 +14,15 @@ echo "== downloading the vte291 source package =="
 SRPM=$(ls "$T"/vte291-*.src.rpm)
 VER=$(rpm -qp --qf '%{VERSION}' "$SRPM"); FREL=$(rpm -qp --qf '%{RELEASE}' "$SRPM" | sed 's/\.fc[0-9]*$//')
 echo "vte291 $VER-$FREL (the patch was written for 0.84.1; a failure in %prep below means it needs porting)"
-# Nothing to do when this source release was already built with this patch. The copy of the patch in
-# SOURCES is the record of what was built: it is made right before a build, so a package that is newer
-# than a copy with the same content came out of it. (File times of the repository do not say: a git
-# checkout changes them.)
-HAVE=$(ls -t "$W"/RPMS/x86_64/vte291-gtk4-"$VER"-"$FREL"."$REL".*.x86_64.rpm 2>/dev/null | head -1) || true
+# Nothing to do when this source release was already built with this patch, on this Fedora release. The
+# copy of the patch in SOURCES is the record of what was built: it is made right before a build, so a
+# package that is newer than a copy with the same content came out of it. (File times of the repository do
+# not say: a git checkout changes them.)
+# The release tag (.fc45) is part of the name that is looked for: a package built on the previous Fedora
+# release can carry the same source release number (see libcamera/fedora-rpm.sh).
+DIST=$(rpm -E '%{?dist}')
+BUILT=$W/RPMS/x86_64/vte291-gtk4-$VER-$FREL.$REL$DIST.x86_64.rpm     # what the spec's Release line below makes
+HAVE=; if [ -f "$BUILT" ]; then HAVE=$BUILT; fi
 if [ -z "${FORCE:-}" ] && [ -n "$HAVE" ] && cmp -s "$D/vte-touchpad-scroll-units.patch" "$W/SOURCES/vte-touchpad-scroll-units.patch" && [ "$HAVE" -nt "$W/SOURCES/vte-touchpad-scroll-units.patch" ]; then
   echo "up to date: $(basename "$HAVE")"; basename "$HAVE" > "$W/vte-sl7.built"; rm -rf "$T"; exit 0
 fi
@@ -43,5 +47,6 @@ echo "== building (several minutes) =="
 rpmbuild --define "_topdir $W" -ba --nocheck "$SPEC" > "$W/build-vte-sl7.log" 2>&1 || { tail -30 "$W/build-vte-sl7.log"; echo "RPM BUILD FAILED (log: $W/build-vte-sl7.log)"; exit 1; }
 ls "$W"/RPMS/x86_64/vte291*-"$VER"-"$FREL"."$REL"*.rpm "$W"/RPMS/x86_64/vte-profile-"$VER"-"$FREL"."$REL"*.rpm 2>/dev/null | sed 's|.*/||'
 echo "RPMs in $W/RPMS/x86_64 -> sudo $D/../install.sh vte"
-ls -t "$W"/RPMS/x86_64/vte291-gtk4-*."$REL".*.x86_64.rpm | head -1 | xargs basename > "$W/vte-sl7.built"   # what install.sh installs
+[ -f "$BUILT" ] || { echo "the build ended without $(basename "$BUILT"): see $W/build-vte-sl7.log"; exit 1; }
+basename "$BUILT" > "$W/vte-sl7.built"   # what install.sh installs
 rm -rf "$T"

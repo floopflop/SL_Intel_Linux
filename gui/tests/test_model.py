@@ -116,8 +116,26 @@ check("[Touchpad]\nClickForce = 110\nClickAdaptive = true\nHapticIntensity = 75\
 
 again = touchpad.Touchpad()
 check(again.value("TwoFingerMotionScale") == 0.6 and again.is_set("TwoFingerMotionScale") and again.default("TwoFingerMotionScale") == 0.45
-      and again.value("ActivationThreshold") == 30 and not again.changed_elsewhere() is False,
+      and again.value("ActivationThreshold") == 30,
       "touchpad: read again, the values are there and the defaults are still those of the repository")
+
+# what "somebody else changed the file" means: other than what was last read or written here
+fresh = touchpad.Touchpad()
+unread = not fresh.changed_elsewhere()
+fresh.set("FilterBeta", 0.9)
+check(unread and not fresh.changed_elsewhere() and not pad.changed_elsewhere(),
+      "touchpad: a file that was only read, also with a change waiting to be saved, does not count as changed by somebody else")
+saved = open(OWN, "rb").read()
+open(OWN, "wb").write(saved.replace(b"ClickForce = 110", b"ClickForce = 115"))
+seen = pad.changed_elsewhere()
+pad.load()
+between = pad.value("ClickForce")
+open(OWN, "wb").write(saved)                      # put back byte for byte, as sl7-touchpad click 110 would
+back = pad.changed_elsewhere()
+pad.load()
+check(seen and between == 115 and back and pad.value("ClickForce") == 110 and not pad.changed_elsewhere(),
+      "touchpad: a file that somebody changed and then put back byte for byte counts as changed both times "
+      f"(115 g seen in between: {between == 115}; noticed when it went back: {back})")
 
 pad.set("DeactivationThreshold", 35)
 a = (pad.value("ActivationThreshold"), pad.value("DeactivationThreshold"))

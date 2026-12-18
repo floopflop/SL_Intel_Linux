@@ -26,7 +26,7 @@ The parts, one by one:
 
 | Command | What it installs |
 |---|---|
-| `sudo ./install.sh all` | `deps`, `configs`, `kernel`, `iptsd`, `libcamera` and `gui` |
+| `sudo ./install.sh all` | `deps`, `configs`, `kernel`, `iptsd`, `libcamera` and `gui`. A step of the last three that fails is named at the end; the others still run |
 | `sudo ./install.sh deps` | Build dependencies (Fedora; elsewhere it prints the list) |
 | `sudo ./install.sh kernel` | The four patched modules, through DKMS, signed for Secure Boot |
 | `sudo ./install.sh configs` | udev, systemd, modprobe, dracut, libinput and WirePlumber files, the kernel command line, a new initramfs |
@@ -85,6 +85,7 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
   modules are unsigned, so Secure Boot must be off.
 - The modules are built out of tree and take precedence over the distribution's copies;
   `uninstall.sh` returns to those.
+- A rebuild that fails leaves a kernel the modules it had.
 
 ### Touchpad (`iptsd/`)
 
@@ -94,6 +95,8 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
   changing a library version.
 - It goes to `/usr/local`, with the tuned configuration (`configs/etc/iptsd.d/`), a libinput palm
   quirk and udev rules. A service restarts it after every resume.
+- The quirk is a marked block in `/etc/libinput/local-overrides.quirks`; other entries in that file
+  are kept, also by `uninstall.sh`.
 
 ### Webcam (`libcamera/`)
 
@@ -127,7 +130,9 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
   as a wheel click. The patch divides by the cell size.
 - `sudo ./install.sh vte` rebuilds Fedora's `vte291` with it and version-locks the result. Restart
   the terminals afterwards.
-- Once VTE fixes the issue: `sudo dnf versionlock delete vte291 vte291-gtk4 vte-profile`, then
+- VTE fixed it upstream on 2026-12-05, after its 0.84.3 release, which Fedora ships and which still
+  needs the patch. Once Fedora has a release with the fix:
+  `sudo dnf versionlock delete vte291 vte291-gtk4 vte-profile`, then
   `sudo dnf distro-sync 'vte291*' vte-profile`.
 
 ## Settings

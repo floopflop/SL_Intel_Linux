@@ -31,12 +31,17 @@ def parse(path):
     """One configuration file as {section: {key: (name as written, value)}}, both in lower case, read the way
     iptsd reads it: names without regard to case, a comment after a value only behind " ;", the first of two
     lines for one key."""
-    found, section = {}, None
     try:
-        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        with open(path, "rb") as f:
+            return parse_text(f.read())
     except OSError:
-        return found
-    for line in lines:
+        return {}
+
+
+def parse_text(data):
+    """parse() for the bytes of a file."""
+    found, section = {}, None
+    for line in data.decode("utf-8", "replace").splitlines():
         line = line.strip()
         if line.startswith("["):
             section = line.strip("[]").strip().lower()
@@ -66,7 +71,7 @@ class Touchpad:
         self.settings = schema.by_key(self.page)
         self.shipped = {}          # what the other files say: {section: {key: (name, value)}}
         self.own = {}              # what the settings file says, the same shape
-        self.written = None        # the text this program last put into the settings file
+        self.on_disk = None        # the bytes of the settings file as this program last read or wrote them
         self.load()
 
     # ------------------------------------------------------------------ reading
@@ -82,7 +87,16 @@ class Touchpad:
             for section, keys in parse(os.path.join(CONFIG_DIR, name)).items():
                 merged.setdefault(section, {}).update(keys)
         self.shipped = merged
-        self.own = parse(SETTINGS)
+        self.on_disk = self._settings_bytes()
+        self.own = parse_text(self.on_disk or b"")
+
+    @staticmethod
+    def _settings_bytes():
+        try:
+            with open(SETTINGS, "rb") as f:
+                return f.read()
+        except OSError:
+            return None
 
     def _text(self, where, setting):
         entry = where.get(setting.section.lower(), {}).get(setting.key.lower())
@@ -194,14 +208,17 @@ class Touchpad:
             os.ftruncate(fd, len(data))
         finally:
             os.close(fd)
-        self.written = data
+        self.on_disk = data
 
     def changed_elsewhere(self):
-        """Whether the settings file holds something this program did not write (sl7-touchpad, an editor)."""
-        try:
-            return open(SETTINGS, "rb").read() != (self.written if self.written is not None else b"")
-        except OSError:
-            return False
+        """Whether the settings file holds something else than this program last read or wrote: sl7-touchpad,
+        an installer or an editor has been at it.
+
+        The comparison is with what was last READ as well, not only with what was last written. Compared with
+        the last write alone, a file that somebody changed and then put back byte for byte looked unchanged
+        although the values in between had been loaded, and before the first write every file looked changed,
+        so that a reload could throw away a change that was waiting to be saved."""
+        return self._settings_bytes() != self.on_disk
 
     # ------------------------------------------------------------------ state of the daemon
     def paths(self):

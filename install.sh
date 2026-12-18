@@ -73,10 +73,16 @@ enable_dkms_fallback() {
 # modprobe.d softdep, the dracut omit list), so they must be in place before anything rebuilds it.
 install_config_files() {
   echo "== config files =="
-  (cd "$D/configs" && find . -type f | while read -r f; do install -D -m 644 "${f#./}" "/${f#./}"; done)
+  (cd "$D/configs" && find . -type f ! -path ./etc/libinput/local-overrides.quirks | while read -r f; do install -D -m 644 "${f#./}" "/${f#./}"; done)
+  install_quirks
   chmod 755 /usr/lib/systemd/system-sleep/btintel-pcie.sh /usr/lib/systemd/system-sleep/sl7-suspend-log.sh \
             /usr/lib/systemd/system-sleep/sl7-card-reader.sh   # systemd-sleep runs executables only
 }
+# libinput reads one file of local quirks, /etc/libinput/local-overrides.quirks, so it may hold sections
+# for other devices that somebody put there. The repository's section is put into it between two marker
+# lines and everything else is kept (tools/quirks-section.py); written over the file, as it used to be,
+# those sections were gone without a word.
+install_quirks() { python3 -I "$D/tools/quirks-section.py" install "$D/configs/etc/libinput/local-overrides.quirks" /etc/libinput/local-overrides.quirks; }
 # Fedora's dkms rebuilds every initramfs after each transaction (framework.conf: post_transaction="dracut ...").
 dkms_regenerates_initramfs() { grep -qsE '^post_transaction=.*(dracut|initramfs|mkinitcpio)' /etc/dkms/framework.conf /etc/dkms/framework.conf.d/*.conf; }
 regen_initramfs() {
@@ -146,6 +152,41 @@ cmd_deps() {
   esac
 }
 
+# dkms builds a changed source tree of the same version only after the old build has been removed, and
+# "dkms remove --all" takes the installed modules of every kernel with it before anything new exists. A
+# build that then fails (kernel.org not answering and nothing cached, a compile error after a toolchain
+# update) used to leave every kernel with the distribution's modules: no internal keyboard, battery or
+# power button at the next boot. So the installed modules are kept aside first, and put back for every
+# kernel that does not get new ones, also when the script ends early. That includes kernels that are not
+# built at all (no headers any more): a fallback kernel keeps the modules it had.
+KEEP_DIR=            # where they are kept while cmd_kernel runs
+KEEP_FOR=            # the kernels whose modules are there and have not been replaced by a new build
+KERNEL_KEPT=         # set when the running kernel got its old modules back
+INITRAMFS_DONE=      # set when put_modules_back rebuilt the initramfs
+save_modules() {   # <kernel>: copies its patched modules (dkms: extra/ or updates/, compressed or not); false when it has none
+  local m f n=0
+  for m in $MODULES; do
+    f=$(modinfo -k "$1" -n "$m" 2>/dev/null) || continue
+    case $f in "/lib/modules/$1/extra/"*|"/lib/modules/$1/updates/"*)
+      install -D -m 644 "$f" "$KEEP_DIR/$1/${f#"/lib/modules/$1/"}"; n=$((n + 1));; esac
+  done
+  [ $n -gt 0 ]
+}
+put_modules_back() {   # for the kernels still in KEEP_FOR; then the copies go
+  local kv f back=
+  [ -n "$KEEP_DIR" ] || return 0
+  for kv in $KEEP_FOR; do
+    [ -d "/lib/modules/$kv" ] || continue
+    (cd "$KEEP_DIR/$kv" && find . -type f) | while IFS= read -r f; do install -D -m 644 "$KEEP_DIR/$kv/${f#./}" "/lib/modules/$kv/${f#./}"; done
+    depmod -a "$kv" || true
+    echo "  $kv: no new modules; the ones that were installed before are back in place"
+    back=1; if [ "$kv" = "$K" ]; then KERNEL_KEPT=1; fi
+  done
+  rm -rf "$KEEP_DIR"; KEEP_DIR=; KEEP_FOR=
+  # the initramfs that dkms made after the removal has the distribution's modules in it
+  if [ -n "$back" ]; then regen_initramfs; INITRAMFS_DONE=1; fi
+}
+
 cmd_kernel() {
   need_root kernel
   # every installed kernel that has headers, the running one first
@@ -153,13 +194,16 @@ cmd_kernel() {
   local kernels=() kv m
   for kv in "$K" $(ls /lib/modules 2>/dev/null | grep -vx "$K"); do
     [ -d "/lib/modules/$kv/build" ] || continue
-    if [ "$(printf '%s\n' 7.2 "${kv%%-*}" | sort -V | head -1)" != 7.2 ]; then echo "skipping $kv (older than 7.2)"; continue; fi
+    if [ "$(printf '%s\n' 7.2 "${kv%%[-+]*}" | sort -V | head -1)" != 7.2 ]; then echo "skipping $kv (older than 7.2)"; continue; fi
     kernels+=("$kv"); done
   [ ${#kernels[@]} -gt 0 ] || { echo "no installed kernel has headers (Fedora: dnf install kernel-devel-$K)"; exit 1; }
   [ -d "/lib/modules/$K/build" ] || echo "WARNING: no headers for the running kernel $K; building for ${kernels[*]} instead (reboot into one of them)"
   install_config_files   # the modprobe.d softdep and the dracut omit list must be in place before the initramfs is rebuilt
   if command -v dkms >/dev/null; then
     echo "== DKMS: $DKMS_NAME/$DKMS_VER =="
+    KEEP_DIR=$(mktemp -d); KEEP_FOR=
+    for kv in $(ls /lib/modules 2>/dev/null); do if save_modules "$kv"; then KEEP_FOR="$KEEP_FOR $kv"; fi; done
+    trap put_modules_back EXIT     # whatever ends this script before the builds are through
     [ -n "$(dkms status -m "$DKMS_NAME" -v "$DKMS_VER" 2>/dev/null)" ] && dkms remove -m "$DKMS_NAME" -v "$DKMS_VER" --all >/dev/null 2>&1 || true
     rm -rf "/usr/src/$DKMS_NAME-$DKMS_VER"; mkdir -p "/usr/src/$DKMS_NAME-$DKMS_VER"
     cp "$D"/kernel/dkms.conf "$D"/kernel/Kbuild "$D"/kernel/fetch-sources.sh "$D"/kernel/port-patches.py "/usr/src/$DKMS_NAME-$DKMS_VER/"
@@ -171,14 +215,17 @@ cmd_kernel() {
     for kv in "${kernels[@]}"; do
       echo "== DKMS build for $kv =="
       rm -f "/lib/modules/$kv/updates/"{surface_aggregator_registry,ov02c10,snd-soc-sdw-utils,intel-ipu7-isys}.ko   # stale manual installs
-      if dkms build -m "$DKMS_NAME" -v "$DKMS_VER" -k "$kv" && dkms install -m "$DKMS_NAME" -v "$DKMS_VER" -k "$kv" --force; then echo "built and installed for $kv"
+      if dkms build -m "$DKMS_NAME" -v "$DKMS_VER" -k "$kv" && dkms install -m "$DKMS_NAME" -v "$DKMS_VER" -k "$kv" --force; then
+        echo "built and installed for $kv"
+        KEEP_FOR=$(for m in $KEEP_FOR; do [ "$m" = "$kv" ] || printf ' %s' "$m"; done)   # this kernel has new ones
       else echo "WARNING: DKMS build FAILED for $kv (see /var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/make.log)"; [ "$kv" = "$K" ] && KERNEL_FAILED=1; fi
       depmod -a "$kv"
     done
+    put_modules_back; trap - EXIT
     for kv in "${kernels[@]}"; do for m in $MODULES; do
       case "$(modinfo -k "$kv" -n "$m" 2>/dev/null)" in */extra/*|*/updates/*) ;; *) echo "ERROR: $m for $kv still resolves to the distribution's module (build failed?)"; [ "$kv" = "$K" ] && KERNEL_FAILED=1;; esac; done; done
     echo "DKMS will rebuild the modules for every new kernel (at kernel installation, or at boot if that failed)."
-    if dkms_regenerates_initramfs; then echo "(dkms rebuilt the initramfs)"; else regen_initramfs; fi
+    if [ -n "$INITRAMFS_DONE" ]; then :; elif dkms_regenerates_initramfs; then echo "(dkms rebuilt the initramfs)"; else regen_initramfs; fi
     ensure_mok_enrolled
   else
     echo "== no dkms: building without signing (re-run after every kernel update) =="
@@ -191,7 +238,8 @@ cmd_kernel() {
     done
     regen_initramfs
   fi
-  if [ -n "$KERNEL_FAILED" ]; then echo "MODULES FOR THE RUNNING KERNEL ARE NOT INSTALLED: fix the build error above, then re-run: sudo $0 kernel"
+  if [ -n "$KERNEL_FAILED" ] && [ -n "$KERNEL_KEPT" ]; then echo "THE NEW MODULES FOR THE RUNNING KERNEL DID NOT BUILD; the ones that were installed before are still in place. Fix the build error above, then re-run: sudo $0 kernel"
+  elif [ -n "$KERNEL_FAILED" ]; then echo "MODULES FOR THE RUNNING KERNEL ARE NOT INSTALLED: fix the build error above, then re-run: sudo $0 kernel"
   else echo "modules installed; they take effect after a reboot"; fi
 }
 
@@ -291,7 +339,7 @@ cmd_iptsd() {
   local sf=/etc/iptsd.d/99-zz-touchpad-settings.conf
   [ -e "$sf" ] || : > "$sf"
   chown root:"$(admin_group)" "$sf"; chmod 664 "$sf"
-  install -D -m 644 "$D/configs/etc/libinput/local-overrides.quirks" /etc/libinput/local-overrides.quirks
+  install_quirks
   install -D -m 644 "$D/configs/etc/udev/rules.d/91-iptsd-keep-fuzz.rules" /etc/udev/rules.d/91-iptsd-keep-fuzz.rules
   # The unit that restarts iptsd after resume comes with iptsd itself now (floopflop/iptsd installs
   # iptsd-resume.service next to iptsd@.service, enabled). The copy that this installer used to put into /etc
@@ -346,6 +394,7 @@ install_sl7_rpms() {
 cmd_libcamera() {
   need_root libcamera
   local H; H=$(user_home)
+  local tuning=/usr/share/libcamera/ipa/simple/ov02c10.yaml     # where the tuning file goes; the source build may know better
   if [ $DISTRO = fedora ]; then
     rpm -q libcamera >/dev/null 2>&1 || { echo "libcamera is not installed; install it first (dnf install libcamera libcamera-tools)"; exit 1; }
     [ "$(rpm -q --qf '%{VERSION}' libcamera)" = 0.7.2 ] || { echo "installed libcamera is $(rpm -q --qf '%{VERSION}' libcamera); the patch is for 0.7.2 only"; exit 1; }
@@ -364,7 +413,7 @@ cmd_libcamera() {
     echo "== installing libcamera 0.7.2-$rel =="
     install_sl7_rpms "$R" "0.7.2-$rel" "libcamera libcamera-ipa libcamera-tools" \
       libcamera libcamera-ipa libcamera-tools libcamera-devel libcamera-gstreamer libcamera-qcam libcamera-v4l2 python3-libcamera
-    install_tuning /usr/share/libcamera/ipa/simple/ov02c10.yaml
+    install_tuning "$tuning"
   else
     if [ ! -d "$D/libcamera/stage" ] || [ -n "$(find "$D/libcamera/libcamera-0.7.2-sl7.patch" "$D/libcamera/source-build.sh" -newer "$D/libcamera/stage" -print -quit)" ]; then
       as_user "$D/libcamera/source-build.sh"   # no stage yet, or the patch or the script changed since
@@ -377,9 +426,12 @@ cmd_libcamera() {
     # The tuning file names algorithms that only the patched library has. If programs load another copy
     # (a multiarch directory that comes first in the loader's search order), that copy rejects the file
     # and the camera stops working: check before installing it.
+    # Neither pipe ends its reader early (no "| head -1", no exit in awk): under pipefail a writer that is
+    # cut off counts as a failure, and with a loader cache of more than a pipe's worth of entries behind
+    # the match that ended this script here, between the copy of the library and the tuning file.
     local staged active
-    staged=$(cd "$D/libcamera/stage" && find . -name 'libcamera.so.0.7' | head -1); staged=/${staged#./}
-    active=$(ldconfig -p | awk '$1 == "libcamera.so.0.7" { print $NF; exit }')
+    staged=$(cd "$D/libcamera/stage" && find . -name 'libcamera.so.0.7' -print -quit); staged=/${staged#./}
+    active=$(ldconfig -p | awk '$1 == "libcamera.so.0.7" && !seen++ { print $NF }')
     if [ -n "$active" ] && [ "$(readlink -f "$active")" != "$(readlink -f "$staged")" ]; then
       echo "ERROR: the patched library is $staged, but programs load $active."
       echo "The tuning file was NOT installed: the library in use would reject it and the camera would stop working."
@@ -387,11 +439,18 @@ cmd_libcamera() {
       echo "  LIBDIR=$(dirname "$active") $D/libcamera/source-build.sh && sudo $0 libcamera"
       exit 1
     fi
-    local ipadir; ipadir=$(dirname "$(find /usr/share/libcamera/ipa /usr/local/share/libcamera/ipa -name uncalibrated.yaml 2>/dev/null | head -1)")
-    install_tuning "${ipadir:-/usr/share/libcamera/ipa/simple}/ov02c10.yaml"
+    # The tuning goes next to the IPA's uncalibrated.yaml: where the build that was just copied put it
+    # (whatever its prefix), else where a libcamera that is installed has it, else the usual place.
+    # (dirname of an empty find result is ".", not empty: the tuning used to land in the current directory
+    # then, with the usual place printed below.)
+    local found
+    found=$(cd "$D/libcamera/stage" && find . -name uncalibrated.yaml -path '*/ipa/simple/*' -print -quit); found=${found:+/${found#./}}
+    [ -n "$found" ] || found=$(find /usr/share/libcamera/ipa /usr/local/share/libcamera/ipa -name uncalibrated.yaml -print -quit 2>/dev/null) || true
+    if [ -n "$found" ]; then tuning=$(dirname "$found")/ov02c10.yaml; fi
+    install_tuning "$tuning"
     echo "pin/hold your libcamera packages so an update does not overwrite this build"
   fi
-  echo "tuning: /usr/share/libcamera/ipa/simple/ov02c10.yaml"; restart_wireplumber
+  echo "tuning: $tuning"; restart_wireplumber
 }
 
 # Optional. VTE's GTK4 build (Ptyxis, GNOME Console) passes touchpad deltas, which GTK delivers in
@@ -559,13 +618,27 @@ cmd_status() {
   else "$D/audio/install.sh" status 2>/dev/null | sed 's/^/  /' || true; fi
 }
 
+# A step of "all" that the steps after it do not need. One that ends early (cmd_libcamera does, for a
+# libcamera other than 0.7.2 for one) used to end the script: no settings window, and no closing lines,
+# which is where the instructions for the Secure Boot key are. It runs in a subshell with an errexit of
+# its own; as the left side of "||" it would run with errexit switched off altogether.
+ALL_FAILED=
+step() {   # <name> <function>
+  local rc
+  set +e; ( set -e; "$2" ); rc=$?; set -e
+  if [ $rc != 0 ]; then ALL_FAILED="$ALL_FAILED $1"; echo "== $1 did not finish (status $rc); going on with the rest =="; fi
+}
+
 case "${1:-help}" in
   deps) cmd_deps;; kernel) cmd_kernel;; configs) cmd_configs;; iptsd) cmd_iptsd;; libcamera) cmd_libcamera;; vte) cmd_vte;; gui) cmd_gui;; status) cmd_status;;
   audio) shift; exec "$D/audio/install.sh" "$@";;
   firmware) shift; exec "$D/firmware/sl7-firmware" "$@";;
-  all) cmd_deps; SKIP_REGEN=1 cmd_configs; cmd_kernel; cmd_iptsd; cmd_libcamera; cmd_gui; echo
+  all) cmd_deps; SKIP_REGEN=1 cmd_configs; cmd_kernel; step iptsd cmd_iptsd; step libcamera cmd_libcamera; step gui cmd_gui; echo
+       for s in $ALL_FAILED; do echo "NOT DONE: $s (its messages are above). When that is sorted out: sudo $0 $s"; done
+       word="All done."; [ -z "$ALL_FAILED" ] || word="The rest is done."
        if [ -n "$KERNEL_FAILED" ]; then echo "NOT DONE: the kernel modules did not build (see the DKMS warning above and /var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/make.log)."
-       elif [ -n "$MOK_PENDING" ]; then echo "All done. Reboot now. Press a key when the blue MOK manager screen appears (it times out after ~10 s), then Enroll MOK, Continue, Yes, enter the password you chose, Reboot."
-       else echo "All done. Reboot to activate the kernel modules and the command line."; fi; cmd_status;;
+       elif [ -n "$MOK_PENDING" ]; then echo "$word Reboot now. Press a key when the blue MOK manager screen appears (it times out after ~10 s), then Enroll MOK, Continue, Yes, enter the password you chose, Reboot."
+       else echo "$word Reboot to activate the kernel modules and the command line."; fi; cmd_status
+       [ -z "$KERNEL_FAILED$ALL_FAILED" ] || exit 1;;
   *) sed -n '2,13p' "$0";;
 esac

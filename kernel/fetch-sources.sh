@@ -8,10 +8,20 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 K=${1:-$(uname -r)}
-VER=${K%%-*}                                   # 7.2.11-200.fc44.x86_64 -> 7.2.11 ; 7.3.0-... -> 7.3.0
-IFS=. read -r V1 V2 V3 _ <<<"$VER.0"           # series and patch level; x.y.0 is tagged vx.y
-SERIES=$V1.$V2; PL=${V3:-0}
-case $PL in ''|*[!0-9]*) PL=0;; esac
+# Series and patch level are the numbers the version starts with, whatever the distribution appends and
+# however: 7.2.11-200.fc44.x86_64 -> 7.2.11 ; 7.2.9+deb14-amd64 -> 7.2.9 ; 7.3.0-... and 7.3-... -> 7.3.0,
+# which is tagged v7.3. Cut at the first "-" only, Debian's version kept its "+deb14", its patch level
+# was no number and became 0 without a word: modules from v7.2 for a 7.2.9 kernel.
+if [[ $K =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]; then
+  V1=${BASH_REMATCH[1]}; V2=${BASH_REMATCH[2]}; PL=${BASH_REMATCH[4]:-0}
+  PL=$((10#$PL))                               # 7.2.09 is patch level 9, not an octal number
+elif [ -n "${KERNEL_TAG:-}" ]; then V1=0; V2=0; PL=0        # the tag is named: nothing is derived from the version
+else
+  echo "cannot read series and patch level from the kernel version '$K': not guessing which sources it is built from."
+  echo "Name the stable tag they are from: KERNEL_TAG=vX.Y.Z $0 $K"
+  exit 1
+fi
+VER=$V1.$V2.$PL; SERIES=$V1.$V2
 WANT=$PL                                       # this kernel's own patch level; PL goes down below
 tag_of() { if [ "$1" -gt 0 ]; then echo "v$SERIES.$1"; else echo "v$SERIES"; fi; }
 B=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/plain

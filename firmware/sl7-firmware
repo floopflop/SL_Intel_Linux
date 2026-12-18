@@ -616,14 +616,23 @@ def prepare(msi_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     leftovers = glob.glob(os.path.join(out_dir, ".work-*"))            # of a run that was killed
     if os.listdir(out_dir) and manifest is None and not leftovers:
-        raise Problem(f"{out_dir} is not empty and was not made by this program; choose another directory")
+        raise Problem(f"{out_dir} is not empty and was not made by this program: its files are not touched.\n"
+                      "If it holds what an earlier version of this program left when it was cut off (archives "
+                      "without a manifest.json), remove the directory and run this again.")
     for old in [os.path.join(out_dir, entry["cab"]) for entry in (manifest or {}).get("capsules", [])] + [os.path.join(out_dir, "manifest.json")]:
         if os.path.isfile(old):
             os.unlink(old)
     for old in leftovers:
         shutil.rmtree(old, ignore_errors=True)
     say("  unpacking (once per pack; takes up to a minute and a gigabyte of room in the cache while it runs) ...")
+    # Everything is made inside the work directory, the archives too, and they go into out_dir together
+    # with the manifest at the very end. Built straight into out_dir, a run that failed or was interrupted
+    # at the second archive left archives without a manifest and no work directory: what the test above
+    # takes for somebody else's files, so that every later run refused the directory.
     work = tempfile.mkdtemp(prefix=".work-", dir=out_dir)
+    built = os.path.join(work, "archives")
+    os.makedirs(built)
+    placed = []
     try:
         cabinets = pack.cabinets(work)
         by_place = {(f["folder"].lower(), f["name"].lower()): f for f in files}
@@ -673,21 +682,33 @@ def prepare(msi_path, out_dir):
             cab = os.path.splitext(entry["capsule"])[0] + ".cab"
             if any(c["cab"] == cab for c in capsules):
                 cab = f"{os.path.splitext(entry['capsule'])[0]}-{entry['guid'][:8]}.cab"
-            status, output = run([fwupdtool, "build-cabinet", os.path.join(out_dir, cab), os.path.join(build, entry["capsule"]),
+            status, output = run([fwupdtool, "build-cabinet", os.path.join(built, cab), os.path.join(build, entry["capsule"]),
                                   os.path.join(build, "firmware.metainfo.xml")])
-            if status != 0 or not os.path.isfile(os.path.join(out_dir, cab)):
+            if status != 0 or not os.path.isfile(os.path.join(built, cab)):
                 raise Problem(f"fwupdtool could not build the archive for {entry['capsule']} (status {status}):\n{output[-800:]}")
             capsules.append({"name": entry["name"] or entry["capsule"], "guid": entry["guid"], "version": entry["version"],
                              "driver_version": entry["driver_version"], "date": entry["date"], "inf": entry["inf"],
                              "capsule": entry["capsule"], "capsule_sha256": identity[2], "cab": cab,
-                             "cab_sha256": sha256_file(os.path.join(out_dir, cab))})
+                             "cab_sha256": sha256_file(os.path.join(built, cab))})
+        manifest = {"format": FORMAT, "pack": os.path.basename(msi_path), "msi_sha256": digest, "capsules": capsules, "skipped": skipped}
+        with open(os.path.join(work, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=1)
+            f.write("\n")
+        # All is made: into place, the manifest last. While this runs the work directory is still there, so a
+        # run that is killed here is recognised as this program's next time; one that is interrupted takes
+        # back what it has placed (below).
+        for name in [c["cab"] for c in capsules] + ["manifest.json"]:
+            placed.append(os.path.join(out_dir, name))
+            os.replace(os.path.join(built if name != "manifest.json" else work, name), placed[-1])
+    except BaseException:
+        for path in placed:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    manifest = {"format": FORMAT, "pack": os.path.basename(msi_path), "msi_sha256": digest, "capsules": capsules, "skipped": skipped}
-    with open(os.path.join(out_dir, "manifest.json.new"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=1)
-        f.write("\n")
-    os.replace(os.path.join(out_dir, "manifest.json.new"), os.path.join(out_dir, "manifest.json"))
     return manifest
 
 
