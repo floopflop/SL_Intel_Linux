@@ -96,7 +96,7 @@ TOUCHPAD = Page(
               "your fingers, and the touchpad reconnects for a moment", section=T, lo=0, hi=0.5, step=0.01, digits=2,
               unit="mm", default=0.25),
         )),
-        Group("Pointer details", expander="Landing, lifting and the button", settings=(
+        Group("Pointer details", expander="Landing and lifting", settings=(
             S("FilterDerivativeCutoff", "Speed estimate cutoff", "Smoothing of the speed that the filter above works with",
               section=T, lo=1, hi=20, step=0.5, digits=1, unit="Hz", default=5),
             S("SettleMs", "Landing: settle time", "After touch-down, slow motion is ignored for this long", section=T,
@@ -137,6 +137,9 @@ TOUCHPAD = Page(
               "0 leaves it to the filter", section=C, lo=0, hi=0.2, step=0.01, digits=2, unit="cm", default=0.04),
             S("OrientationThresholdMax", "Largest angle change", "A contact whose fitted angle jumps further is skipped "
               "for a frame. 180 never skips", section=C, lo=1, hi=180, step=1, unit="°", default=15),
+            S("RepositionCeiling", "Farthest step between frames", "A touch that is farther than this from where it was "
+              "a frame before counts as a new touch. In pad widths and heights: 0.15 is 18 mm to the side, 12 mm up or "
+              "down. 0: no limit", section=C, lo=0, hi=0.5, step=0.01, digits=2, default=0.15),
         )),
     ),
 )

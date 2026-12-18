@@ -3,7 +3,7 @@
 
 Run as root, in a terminal you can see while using the touchpad:
 
-    sudo tools/capture-feel.py        # about three and a half minutes; each gesture is prompted
+    sudo tools/capture-feel.py        # about four minutes; each gesture is prompted
     sudo tools/capture-feel.py palm   # about three minutes: thumbs and palms (engineering log, 2026-12-11)
     sudo tools/capture-feel.py flick  # about a minute and a half: quick two- and three-finger flicks
 
@@ -81,6 +81,12 @@ PHASES = [
     ("scroll-flick", "TWO fingers: scroll and flick so that the page coasts, up and down.", 10),
     ("scroll-slow", "TWO fingers: scroll slowly, stop precisely, lift. Repeat.", 10),
     ("taps", "Tap lightly with ONE finger about once per second, at different spots.", 8),
+    # The two below are for the tracker's ceiling on frame-to-frame matches ([Contacts] RepositionCeiling): a
+    # finger that lands in the frame in which another one leaves, and what a palm does to the contacts.
+    ("taps-alternate", "TWO fingers far apart, one of each hand is easiest: tap in turn, left, right, left, right, "
+                       "as FAST as you can, like drumming. One should land as the other leaves.", 10),
+    ("palm", "Rest the heel of your hand on the pad the way it lands while typing and move the pointer with a "
+             "finger. Now and then lean on the palm, lift it, and put it back.", 14),
 ]
 
 

@@ -225,7 +225,9 @@ at the start scale and not at the motion scale, because libinput and GNOME Shell
 fingers have moved 1.5 mm (scroll) or 3.5 mm (swipe) and that travel is lost; with these values a slow
 scroll starts after 1.5 mm and a slow swipe after 1.8 mm of finger travel; lower `MultiFingerStartScale`
 towards 1 if resting fingers start swipes, `HysteresisMm` (0.12, libinput's dead zone: the travel before the pointer starts or
-reverses). Pointer feel, all per contact and in mm and mm/s: `FilterMinCutoff` (2.0 Hz; lower is
+reverses), `RepositionCeiling` (not in the file, iptsd's own 0.15: a contact that is farther from where it was
+a frame before, 18 mm to the side or 12 mm up or down on this pad, counts as a new touch; 0 switches that
+off). Pointer feel, all per contact and in mm and mm/s: `FilterMinCutoff` (2.0 Hz; lower is
 steadier at rest and slower to start), `FilterBeta` (0.6; higher follows fast motion more closely
 and lets more noise into slow motion), `SettleMs`/`SettleSpeed` (150 / 8: after touch-down, motion
 slower than this is ignored for that long), `BreakDrop`/`BreakSpeed` (0.12 / 30: a slow finger

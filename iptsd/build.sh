@@ -16,7 +16,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 URL=https://github.com/floopflop/iptsd.git
-COMMIT=0e17523adad86335afd728e7ab79774233a26ed5   # branch sl7 of the fork: the commit that gets built
+COMMIT=db90f7dccc9ee57cfda1194b4608cedd5a9ac097   # branch sl7 of the fork: the commit that gets built
 SRC=$D/src
 # iptsd dependencies whose shared libraries must not be used: built from the wraps in src/subprojects
 # instead ('inih' is the subproject that provides INIReader).

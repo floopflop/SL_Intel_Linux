@@ -2260,3 +2260,101 @@ say whether the button was pressed.
 Nothing of iptsd runs on the way into sleep, and nothing of it is in the path of a wake: its unit starts after
 the session is thawed. Not known: why the lid did not wake the machine at once this time, if that is what
 happened.
+
+## 2026-12-18 later: the tracker's ceiling as a setting (`RepositionCeiling`); its unit is not the diagonal
+
+For the question left open on 2026-12-17 (ceiling in or out), the pad has to be asked, and a constant cannot
+be tried. So it is a setting now: `[Contacts] RepositionCeiling`, iptsd's own value 0.15, `0` switches the
+ceiling off. Fork commit db90f7d on `sl7`, which `iptsd/build.sh` names; the commit is not on GitHub yet (the
+build tree has it from a fetch out of the local clone `~/iptsd`). `sl7-settings` has it as the last row of
+"Contact detection": "Farthest step between frames", 0 to 0.5.
+
+A correction on the way. The ceiling is not "0.15 of the diagonal: 2.2 cm in one frame", as the entry of
+2026-12-17 and the fork's commit 6b57dcc say. The contact finder normalizes a position by the width (x) and
+the height (y) of the surface, and the tracker measures between such positions: 0.15 is 15 % of the width
+for a move to the side and 15 % of the height for one up or down, 18 and 12 mm on this pad (12 x 8 cm).
+The new commit's message and the comment in the tracker's configuration say so.
+
+In the daemon: the value goes into the contact finder's configuration, off is the largest finite number (not
+infinity, which the tracker uses to mark the pairs that are taken or out of reach), and a change counts as a
+change of the finder, so it is applied while the daemon runs, with a new finder once nothing touches the pad.
+
+Checks without the pad, the daemon's touch output over the three recordings: unset and at 0.15, byte for byte
+what it was; at 0, byte for byte the output of yesterday's build with the ceiling taken out. Changed from 0.15
+to 0 at frame 500 of the palm recording: "Settings changed: applied", and against a run with the same reload
+and the ceiling kept (0.149999) the output differs in the same ten stretches, 961 lines, in which the two fixed
+settings differ; palm-press 6 touches and 0.7 mm of travel as with the ceiling off from the start.
+Seen on the way, not looked into: a reload that replaces the finder changes the output by itself, against
+no reload 1,895 lines in eleven stretches of the palm recording, the first three seconds after the reload
+(palm-rest 14 touches and 4.7 mm against 15 and 5.1). The new finder starts from nothing; which part of its
+state does it is open. Comparisons of a live change have to be between two runs with the same reload.
+`gui/tests/test_model.py` and `gui/tests/smoke.py` pass; the row is in the picture of the touchpad page.
+With the debounce gone, the expander "Pointer details" no longer says "and the button".
+
+Not on the pad yet (`sudo ./install.sh iptsd`, `sudo ./install.sh gui`). What it is for: with 0 and with
+0.15, a palm that rests and one that presses while a finger points (the recording says 0 is no worse), and
+what no recording has, two fingers tapping in turn so fast that one lands in the frame in which the other
+leaves.
+
+## 2026-12-18 late morning: the ceiling setting on the pad; a first capture in which it does nothing; two more phases for `capture-feel.py`
+
+The user installed it (10:14 `sudo ./install.sh iptsd`, 10:17 `gui`), tried the row in `sl7-settings` (the
+journal has "Settings changed: applied" from 10:20 on), left it at 0, the ceiling off, and recorded:
+`sudo tools/capture-feel.py`, `captures/feel-20261218-102955.*`, the thirteen phases the tool had.
+
+The daemon's touch output over that recording with the ceiling at 0.15 and at 0: the same, byte for byte,
+53,237 events from 14,682 frames. Why: the fastest contact moves 0.081 from one frame to the next (6.5 mm up
+or down, a scroll flick), 54 % of the ceiling. And a contact appears more than 0.15 away from one that has
+gone 41 times, but never sooner than 128 ms later (the fingers coming back for the next flick), and never
+within 50 ms; the ceiling is about the next frame, 8 ms. The taps phase is 6 taps with one finger. What the
+virtual touchpad sent during the recording has no move larger than 4.2 mm between two reports, and libinput
+said nothing about a jump.
+
+So the session never asks for what the ceiling is for. `tools/capture-feel.py` gets two phases at the end of
+its default session, which is 15 phases and about four minutes now:
+- `taps-alternate`, 10 s: two fingers far apart, one of each hand, tapping in turn as fast as they can.
+- `palm`, 14 s: the heel of the hand resting where it lands while typing, a finger moving the pointer, the
+  palm leaned on, lifted and put back now and then.
+
+## 2026-12-18 late morning, second capture: two fingers tapping in turn; without the ceiling one touch that jumps 77 mm; the ceiling stays
+
+`captures/feel-20261218-103830.*`, the fifteen phases, again recorded with the ceiling off.
+
+`taps-alternate`: 72 contacts in 10 s. From the last frame of one finger to the first frame of the other it is
+36 ms in the median; in 19 of the 70 hand-overs it is three frames or less, in 5 the very next frame. Those 5
+are the case: one contact in the frame before, one in this frame, 76 to 77 mm to the side and 14 to 17 mm up
+or down.
+
+The daemon's touch output for that phase:
+
+| | ceiling 0.15 | ceiling 0 | what the virtual touchpad sent (0) |
+|---|---|---|---|
+| touches | 72 | 67 | 67 |
+| shorter than 180 ms | 71 | 61 | 61 |
+| travel reported | 24.6 mm | 414.3 mm | 414.6 mm |
+| largest move between two reports | 0.4 mm | 77.9 mm | 77.9 mm |
+| moves over 10 mm | 0 | 5 | 5 |
+
+Without the ceiling each of the five is the first finger moving across the pad in one frame, and the two taps
+are one touch that lasts too long to be a tap: five touches fewer, ten taps fewer. With it they are two
+touches. The simulation with 0 is what the pad really did. The journal has no message of libinput about a
+jump in those minutes; whether the pointer jumped on the screen was not noted.
+The two settings differ in three stretches of the recording, 434 lines, all in this phase; everything else is
+the same byte for byte.
+
+`palm`: the touch output is the same with and without the ceiling (25 touches, 700.8 mm, no move over
+3.7 mm). Among the contacts it is not: four times, in frames with two contacts, one keeps its identity over
+44 to 92 mm with the ceiling off. None of that reaches the touches that are reported.
+
+How near real motion comes to the ceiling in this recording: a scroll flick 0.104 (8.3 mm up or down in a
+frame, 69 % of it; 54 % in the first capture), a contact under the palm 0.133.
+
+Decision (the user): the ceiling goes back to 0.15. `RepositionCeiling` is out of
+`/etc/iptsd.d/99-zz-touchpad-settings.conf` again, written the way the window writes it (a value that is the
+default is not kept), and iptsd took it over at the next touch (10:49:40, "Settings changed: applied"): its
+own 0.15 applies.
+
+What is left against the ceiling is one phase of one recording, palm-press on 2026-12-11 (6.8 mm of reported
+travel with it, 0.7 mm without), whose cause was not traced. Not recorded, only reckoned: the ceiling is 18 mm
+to the side, so two fingers side by side that are closer than that are not told apart by it; and it is 12 mm
+up or down, which a flick 1.4 times as fast as the fastest one here would reach.
