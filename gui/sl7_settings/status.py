@@ -46,7 +46,11 @@ def facts(backends):
         rows.append(("Speaker tuning", notes[0] if notes else ("active" if spk.value("Enable") else "installed, switched off"),
                      not notes))
     else:
-        rows.append(("Speaker tuning", "not installed (optional):  ~/SL_Intel_Linux/install.sh audio", None))
+        # the second step of an installation, per user: missing is something to do, taken out is a choice
+        if spk.removed_by_choice():
+            rows.append(("Speaker tuning", "taken out by you; back with:  ~/SL_Intel_Linux/install.sh audio", None))
+        else:
+            rows.append(("Speaker tuning", "not installed for you. Run, without sudo:  ~/SL_Intel_Linux/install.sh audio", False))
 
     cam = backends["camera"]
     ok, why = cam.available()

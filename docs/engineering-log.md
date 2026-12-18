@@ -2571,3 +2571,42 @@ tag is from 2026-12-04: Fedora's `vte291-0.84.3-1.fc45` source package has a `sr
 identical to 0.84.1's, without the fix, and the patch applies to it unchanged (`patch --dry-run`; not
 built). So the patch goes when Fedora ships a release made from the branch after that commit. Decision
 (user): stay as is, on the locked patched 0.84.1, and do not rebuild on 0.84.3.
+
+## 2026-12-18 afternoon: the speaker tuning becomes the second step of an installation, no longer "optional"
+
+Question: with the tuning headers in the repository and nothing to download, why is the speaker tuning
+still optional, and should it not ship with the other fixes?
+
+It should, and the download was the main reason it did not. Two things keep it from being one more step
+of `sudo ./install.sh all`: PipeWire's and WirePlumber's settings belong to the user, so its installer
+refuses root and needs the user's running session; and on a first installation the sound card only
+exists once the patched `snd-soc-sdw-utils` is loaded, which is after the reboot. Considered and not
+done: a job that `all` leaves behind to run at the first login (one command saved, but the sound changes
+at a moment nobody chose and a failure only shows in the journal), and a system-wide installation for
+every account (the simplest model, but every account has its own saved speaker volume, and a filter
+with +24 dB in front of a raw sink that was not lowered first is the failure to design around).
+Decision (user): keep it a command of its own and make it the standard second step.
+
+- README: the install block is three commands, `./install.sh audio` after the reboot; "optional" is gone
+  from the table, the list of fixes and the section title.
+- `install.sh all` ends with "Then the speakers, as yourself and without sudo: ./install.sh audio",
+  unless the kernel modules did not build, the user who called sudo has the tuning, or took it out.
+- `status` (through `audio/install.sh status`): where it is missing, "speaker tuning NOT INSTALLED for this
+  user ... Run: ./install.sh audio".
+- `./install.sh audio remove` leaves `~/.config/sl7-audio/stock-by-choice`, which the next installation
+  takes away again: somebody who went back to the stock path on purpose is not asked at every `status`.
+- sl7-settings: the Status page shows a missing tuning as something to do, and one that was taken out as
+  that.
+Checked: the status line in its three states with a stand-in configuration directory and the real sound
+card; the end of `all` with stand-in steps in four cases; two new checks in `gui/tests/test_model.py` (37
+pass), `smoke.py` passes. Not run: `remove` and a new installation themselves, which would have changed
+the sound set-up of this machine.
+
+Before that, a question about loudness: could the maximum volume go up by 5 dB, and was the missing
+protection firmware the reason for not doing "the 10 dB"? The firmware is the reason the peak at the
+amplifier stays where the stock path had it (-4.5 dBFS against -4.1; 4.5 dB are left to full scale, so
+5 dB do not exist there). The 10 dB were never a boost held back: they are my estimate, not measured,
+of how much quieter top volume became because the stock compressor lifted quiet material by 13.7 dB and
+Microsoft's chain does not. The only way to more loudness would be gain in front of Microsoft's limiter:
+peaks unchanged, dynamic material up to 5 dB louder, dense music more compressed at the top, average
+power up. Decision (user): "leave the audio tuning as it is".

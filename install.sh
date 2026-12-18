@@ -8,7 +8,7 @@
 #   sudo ./install.sh vte        optional, Fedora: VTE rebuilt so touchpad scrolling in Ptyxis/Console TUI programs is sane
 #   sudo ./install.sh gui        sl7-settings: a window for every adjustable setting (touchpad, speakers, camera)
 #   sudo ./install.sh deps       install build dependencies (Fedora; prints the list elsewhere)
-#        ./install.sh audio      optional, as your own user (no sudo): Microsoft's speaker tuning run by PipeWire (audio/install.sh)
+#        ./install.sh audio      the second step, after the reboot, as your own user (no sudo): Microsoft's speaker tuning run by PipeWire
 #   sudo ./install.sh firmware stage PACK.msi   firmware updates from Microsoft's driver pack through fwupd; "firmware check PACK.msi" needs no sudo (firmware/sl7-firmware)
 #        ./install.sh status     what is installed and active (no root needed)
 set -euo pipefail
@@ -629,6 +629,16 @@ step() {   # <name> <function>
   if [ $rc != 0 ]; then ALL_FAILED="$ALL_FAILED $1"; echo "== $1 did not finish (status $rc); going on with the rest =="; fi
 }
 
+# The speaker tuning is the second step of an installation and is not run from here: PipeWire's settings
+# belong to the user and not to root, and the sound card only exists once the patched modules are loaded,
+# which on a first installation is after the reboot. So "all" ends by naming the command, unless the user
+# who called sudo has the tuning already or took it out on purpose (audio/install.sh remove leaves a note).
+audio_next() {
+  local c; c=$(user_home)/.config
+  [ -e "$c/wireplumber/wireplumber.conf.d/60-sl7-speaker.conf" ] || [ -e "$c/sl7-audio/stock-by-choice" ] || \
+    echo "Then the speakers, as yourself and without sudo: $0 audio"
+}
+
 case "${1:-help}" in
   deps) cmd_deps;; kernel) cmd_kernel;; configs) cmd_configs;; iptsd) cmd_iptsd;; libcamera) cmd_libcamera;; vte) cmd_vte;; gui) cmd_gui;; status) cmd_status;;
   audio) shift; exec "$D/audio/install.sh" "$@";;
@@ -638,7 +648,9 @@ case "${1:-help}" in
        word="All done."; [ -z "$ALL_FAILED" ] || word="The rest is done."
        if [ -n "$KERNEL_FAILED" ]; then echo "NOT DONE: the kernel modules did not build (see the DKMS warning above and /var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/make.log)."
        elif [ -n "$MOK_PENDING" ]; then echo "$word Reboot now. Press a key when the blue MOK manager screen appears (it times out after ~10 s), then Enroll MOK, Continue, Yes, enter the password you chose, Reboot."
-       else echo "$word Reboot to activate the kernel modules and the command line."; fi; cmd_status
+       else echo "$word Reboot to activate the kernel modules and the command line."; fi
+       [ -n "$KERNEL_FAILED" ] || audio_next
+       cmd_status
        [ -z "$KERNEL_FAILED$ALL_FAILED" ] || exit 1;;
   *) sed -n '2,13p' "$0";;
 esac

@@ -18,6 +18,7 @@ import threading
 from . import schema
 
 GRAPH = os.environ.get("SL7_AUDIO_GRAPH", os.path.expanduser("~/.config/sl7-audio/speaker-graph.conf"))
+BY_CHOICE = os.path.join(os.path.dirname(GRAPH), "stock-by-choice")     # left by audio/install.sh remove
 SINK = "sl7_speaker"
 DRY = bool(os.environ.get("SL7_SETTINGS_DRY"))          # tests: nothing is sent to PipeWire
 CONTROL = r'^(\s*"{name}"\s*=\s*)(-?[0-9][0-9.]*)'
@@ -208,10 +209,14 @@ class Speakers:
     def paths(self):
         return [GRAPH]
 
+    def removed_by_choice(self):
+        """Whether the user took the speaker tuning out again, as opposed to never having installed it."""
+        return not self.values and os.path.exists(BY_CHOICE)
+
     def available(self):
         if not self.values:
-            return False, ("The speaker tuning of this project is not installed. It is optional and runs as your "
-                           "own user:\n~/SL_Intel_Linux/install.sh audio")
+            return False, ("The speaker tuning is not installed for you. It is set up per user, without sudo:\n"
+                           "~/SL_Intel_Linux/install.sh audio")
         return True, ""
 
     def notes(self):

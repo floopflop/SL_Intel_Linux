@@ -9,6 +9,7 @@ stock distribution kernel. Developed on the 13.8-inch model with Fedora 44 and 4
 ```
 git clone https://github.com/floopflop/SL_Intel_Linux.git && cd SL_Intel_Linux
 sudo ./install.sh all      # then reboot
+./install.sh audio         # after the reboot, without sudo: the speaker tuning
 ./install.sh status        # everything should say patched / active / present
 ```
 
@@ -33,7 +34,7 @@ The parts, one by one:
 | `sudo ./install.sh iptsd` | The touchpad daemon and `sl7-touchpad` |
 | `sudo ./install.sh libcamera` | Patched libcamera 0.7.2 and the camera tuning |
 | `sudo ./install.sh gui` | `sl7-settings`, the settings window |
-| `./install.sh audio` | Optional, per user, no sudo: Microsoft's speaker tuning, run by PipeWire |
+| `./install.sh audio` | The second step, after the reboot, per user and without sudo: Microsoft's speaker tuning, run by PipeWire |
 | `sudo ./install.sh vte` | Optional, Fedora: touchpad scrolling in terminal programs |
 | `./install.sh status` | Nothing: reports what is installed and active (no root) |
 
@@ -46,7 +47,7 @@ VTE packages, the per-user speaker processing, the enrolled signing key.
 |---|---|---|
 | Keyboard, battery, AC, fan, light sensor | Missing: upstream's `MSHW0551` entry is for the Snapdragon model | Intel device group in `surface_aggregator_registry` |
 | Speakers | No sound: the card setup waits forever for a second RT1320 amplifier that the BIOS declares and that never attaches | `snd-soc-sdw-utils` skips peripherals that have not enumerated after 1.5 s |
-| Speaker sound (optional) | Thin and tinny: Windows runs Microsoft's speaker processing, Linux does not | The same chain with Microsoft's numbers, as a PipeWire sink (`audio/`) |
+| Speaker sound | Thin and tinny: Windows runs Microsoft's speaker processing, Linux does not | The same chain with Microsoft's numbers, as a PipeWire sink (`audio/`) |
 | Webcam frame rate | 18.8 fps: the sensor's clock is 12 MHz, the driver only knows 19.2 MHz | `ov02c10` accepts 12 MHz and scales both PLL multipliers |
 | Webcam trails | Flickering line fragments behind moving objects: IPU7 capture DMA does not snoop the CPU caches | `intel-ipu7-isys` flushes each buffer when it is queued and dequeued |
 | Webcam picture | Vignetting, poor white balance, slow exposure, noise, mains flicker bands | libcamera patch and tuning: lens shading from the module EEPROM, shading-aware AWB, fast exposure, anti-banding, denoise, YUYV output |
@@ -108,8 +109,10 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
 - PipeWire clients (GNOME Camera, Firefox) use the camera directly. V4L2-only applications need
   `pipewire-v4l2`: `tools/zoom-camera.sh` starts Zoom through it.
 
-### Speakers (`audio/`, optional, per user)
+### Speakers (`audio/`, per user)
 
+- A step of its own, after the reboot and without sudo: PipeWire's settings belong to the user, and
+  the sound card only exists once the patched modules are loaded. Each account runs it once.
 - On Windows the speakers run through Microsoft's "Surface APO". Its tuning is a JSON file in the
   Surface driver pack. `tuning/` holds its numbers as the plugin is compiled with them, so nothing
   is downloaded.
@@ -122,7 +125,7 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
   and Bluetooth are untouched.
 - The sound card's generic compressor is switched off and its speaker volume lowered by 4 dB, so the
   amplifier never sees a higher level than on the stock path.
-- `./audio/install.sh remove` goes back to the stock path.
+- `./install.sh audio remove` goes back to the stock path; `status` then stops asking for the tuning.
 
 ### Terminal scrolling (`vte/`, optional)
 

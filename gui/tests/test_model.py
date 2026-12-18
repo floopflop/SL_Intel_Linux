@@ -234,6 +234,18 @@ check(read(GRAPH) == original.replace('"Bass limit"   = 45.0', '"Bass limit"   =
 os.remove(GRAPH)
 check(not speakers.Speakers().available()[0], "speakers: without the graph file the page says that the tuning is not installed")
 
+# missing is something to do (the speaker tuning is the second step of an installation); taken out is a choice
+from sl7_settings import status      # noqa: E402
+missing = speakers.Speakers()
+row = [r for r in status.facts({"touchpad": pad, "speakers": missing, "camera": camera.Camera()}) if r[0] == "Speaker tuning"][0]
+check(not missing.removed_by_choice() and row[2] is False and "install.sh audio" in row[1] and "optional" not in row[1],
+      f"speakers: never installed, the Status page asks for it ({row[1]})")
+open(speakers.BY_CHOICE, "w").close()             # what audio/install.sh remove leaves
+row = [r for r in status.facts({"touchpad": pad, "speakers": missing, "camera": camera.Camera()}) if r[0] == "Speaker tuning"][0]
+check(missing.removed_by_choice() and row[2] is None and "taken out" in row[1],
+      f"speakers: taken out with install.sh audio remove, the Status page says so and does not ask ({row[1]})")
+os.remove(speakers.BY_CHOICE)
+
 # ---------------------------------------------------------------------------------------------- camera
 TUNING = os.environ["SL7_CAMERA_TUNING"]
 REPO_TUNING = os.path.join(REPO, "libcamera/tuning/ov02c10.yaml")

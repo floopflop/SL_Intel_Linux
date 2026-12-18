@@ -32,6 +32,10 @@ PLUGIN=$HOME/.local/lib/sl7-audio/sl7_speaker.so
 GRAPH=$CONF/sl7-audio/speaker-graph.conf
 WPCONF=$CONF/wireplumber/wireplumber.conf.d/60-sl7-speaker.conf
 UNIT=$CONF/systemd/user/sl7-speaker-mixer.service
+# Left by "remove": this user went back to the stock path on purpose. The speaker tuning is the standard
+# second step of the installation, and "status", the end of "install.sh all" and sl7-settings say so
+# where it is missing; they do not say it to somebody who took it out.
+BY_CHOICE=$CONF/sl7-audio/stock-by-choice
 CARD=sofsoundwire
 SINK=sl7_speaker
 TITLE="Surface Laptop Speakers"
@@ -178,8 +182,10 @@ cmd_status() {
   elif [ -f "$WPCONF" ]; then
     echo "audio: speaker processing installed but its sink is MISSING (plugin failed to load? journalctl --user -u wireplumber -b | grep -i -e filter -e ladspa)"
     echo "  sound plays unprocessed at a fixed low level and the volume keys do nothing: fix with ./audio/install.sh, or go back with ./audio/install.sh remove"
+  elif [ -e "$BY_CHOICE" ]; then
+    echo "audio: stock speaker path, as chosen with './install.sh audio remove' (DSP compressor $drc, DSP volume $vol); the speaker tuning again: ./install.sh audio"
   else
-    echo "audio: stock speaker path (DSP compressor $drc, DSP volume $vol); optional: ./audio/install.sh"
+    echo "audio: speaker tuning NOT INSTALLED for this user: the speakers play the stock path, thin and tinny (DSP compressor $drc, DSP volume $vol). Run: ./install.sh audio"
   fi
 }
 
@@ -380,6 +386,7 @@ cmd_install() {
   if [ "$(pactl get-default-sink 2>/dev/null || true)" = "$raw" ]; then pactl set-default-sink "$SINK" || true; fi
   # the saved state normally has it already; this covers a machine whose speaker volume was never saved
   wait_for raw_route_volume "$RAW_VOLUME" || echo "NOTE: could not check the raw speaker volume (headphones plugged in?); './audio/install.sh status' verifies it later"
+  rm -f "$BY_CHOICE"
   echo "installed. Output device: $TITLE, volume $(sink_percent)%."
   cmd_status
 }
@@ -393,6 +400,7 @@ cmd_remove() {
   systemctl --user disable sl7-speaker-mixer.service 2>/dev/null || true
   rm -f "$WPCONF" "$GRAPH" "$PLUGIN" "$UNIT"; systemctl --user daemon-reload; rmdir "$(dirname "$GRAPH")" "$(dirname "$PLUGIN")" 2>/dev/null || true
   if have_card; then mixer_set "$DRC_SWITCH" on || true; mixer_set "$DSP_VOLUME" 45,45 || true; fi
+  mkdir -p "$(dirname "$BY_CHOICE")" && : > "$BY_CHOICE"
   start_wireplumber
   echo "removed: stock speaker path, DSP compressor on, speaker volume set to 16%${pct:+ (the processed sink was at $pct%)}"
 }
