@@ -198,7 +198,7 @@ cmd_kernel() {
 cmd_configs() {
   need_root configs
   install_config_files
-  systemctl daemon-reload; systemctl enable iptsd-resume.service >/dev/null 2>&1 || true
+  systemctl daemon-reload
   enable_dkms_fallback
   # The 15" model's card reader is woken before each suspend by the sleep hook sl7-card-reader.sh.
   # The udev rule that kept it active all the time (installed 2026-11-12) fixed sleep but cost 1 W
@@ -249,9 +249,10 @@ iptsd_needs_build() {
   local b=$D/iptsd/src/build
   [ -x "$b/src/iptsd" ] || return 0
   iptsd_tree_meson_matches "$b" || return 0
-  # a patch or the build script newer than the binary: a git pull brought changes that are not built yet
-  # (the new configuration with an old binary would be worse than either alone)
-  [ -z "$(find "$D/iptsd/patches" "$D/iptsd/build.sh" -newer "$b/src/iptsd" -print -quit 2>/dev/null)" ] || return 0
+  # the build script, which names the commit of the fork that gets built, newer than the binary: a git pull
+  # brought changes that are not built yet (the new configuration with an old binary would be worse than
+  # either alone)
+  [ -z "$(find "$D/iptsd/build.sh" -newer "$b/src/iptsd" -print -quit 2>/dev/null)" ] || return 0
   [ -n "$(iptsd_dynamic_deps "$b/src/iptsd")" ]
 }
 # The group whose members administer the machine: wheel on Fedora and Arch, sudo on Debian and Ubuntu.
@@ -292,13 +293,19 @@ cmd_iptsd() {
   chown root:"$(admin_group)" "$sf"; chmod 664 "$sf"
   install -D -m 644 "$D/configs/etc/libinput/local-overrides.quirks" /etc/libinput/local-overrides.quirks
   install -D -m 644 "$D/configs/etc/udev/rules.d/91-iptsd-keep-fuzz.rules" /etc/udev/rules.d/91-iptsd-keep-fuzz.rules
-  install -D -m 644 "$D/configs/etc/systemd/system/iptsd-resume.service" /etc/systemd/system/iptsd-resume.service
+  # The unit that restarts iptsd after resume comes with iptsd itself now (floopflop/iptsd installs
+  # iptsd-resume.service next to iptsd@.service, enabled). The copy that this installer used to put into /etc
+  # would hide it, and the sleep hook of the daemon's earlier base is not part of it any more.
+  if [ -e /etc/systemd/system/iptsd-resume.service ]; then
+    systemctl disable iptsd-resume.service >/dev/null 2>&1 || true; rm -f /etc/systemd/system/iptsd-resume.service
+  fi
+  rm -f /usr/lib/systemd/system-sleep/iptsd
   for b in iptsd iptsd-check-device; do
     deps=$(iptsd_dynamic_deps /usr/local/bin/$b)
     [ -z "$deps" ] || echo "WARNING: /usr/local/bin/$b depends on $deps (it will break at the next soname change; rebuild with iptsd/build.sh)"
     /usr/local/bin/$b --help >/dev/null 2>&1 || { echo "ERROR: /usr/local/bin/$b does not start:"; /usr/local/bin/$b --help 2>&1 | head -3 || true; }
   done
-  systemctl daemon-reload; systemctl enable iptsd-resume.service >/dev/null 2>&1 || true; udevadm control --reload
+  systemctl daemon-reload; udevadm control --reload
   [ -z "$units" ] || systemctl restart $units   # pick up the new binary where iptsd was already running
   # where it was not: the hidraw add event re-runs 50-iptsd.rules, which requests iptsd@<hidraw>.service
   # for the touchpad's node (a no-op for an instance that is already active)
@@ -506,6 +513,9 @@ cmd_status() {
       local tpn; tpn=$(grep -l 'IPTSD Virtual Touchpad' /sys/class/input/event*/device/name 2>/dev/null | head -1 | sed 's#.*/\(event[0-9]*\)/.*#\1#') || tpn=
       if [ -n "$tpn" ] && grep -qE '^HysteresisMm *= *0*\.?[0-9]*[1-9]' /etc/iptsd.d/*.conf 2>/dev/null && ! udevadm info "/dev/input/$tpn" 2>/dev/null | grep -q 'LIBINPUT_FUZZ_35='; then
         echo "  touchpad hysteresis: LOST (a udev change event dropped it; the pointer may jitter under a resting finger). Restart iptsd: sudo systemctl restart 'iptsd@*'"; fi
+      # after a suspend the pad's firmware is back in its mouse mode until iptsd starts again
+      if systemctl show -p Wants suspend.target 2>/dev/null | tr ' =' '\n\n' | grep -qx 'iptsd-resume.service'; then echo "  touchpad after resume: iptsd is restarted (iptsd-resume.service)"
+      else echo "  touchpad after resume: NOTHING RESTARTS iptsd (iptsd-resume.service is not enabled; the touchpad stays in mouse mode after a suspend; run: sudo ./install.sh iptsd)"; fi
       if ! grep -q ClickForce "$ib" 2>/dev/null; then echo "  touchpad click: this iptsd cannot set it (older build; run: sudo ./install.sh iptsd)"
       elif command -v sl7-touchpad >/dev/null; then echo "  touchpad click: $(sl7-touchpad show --line 2>/dev/null) (change with: sl7-touchpad)"; fi
       if [ -x /usr/local/bin/sl7-settings ]; then

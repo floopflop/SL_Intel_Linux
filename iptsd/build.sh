@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build the alex-lentz iptsd fork (Sensel haptic touchpad support for the Surface Laptop 7) with the
-# touchpad fixes in patches/ applied. No root needed. Then: sudo ../install.sh iptsd
+# Build iptsd from our fork of linux-surface/iptsd, https://github.com/floopflop/iptsd (branch sl7: upstream
+# plus the Surface Laptop 7 touchpad work that used to be the patches in this directory). No root needed.
+# Then: sudo ../install.sh iptsd
 # Dependencies: a C++ compiler, meson, ninja, cmake, CLI11, Eigen3 (meson fetches both itself if the
 # distribution has no package), and network access the first time: fmt, spdlog and inih are built from
 # meson's wrap files and linked statically (see below), so their sources are downloaded once into
@@ -14,23 +15,27 @@
 # runtime (glibc, libstdc++, libgcc_s), which stays backward compatible across upgrades.
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
-BASE=3663e96e758145801c3cb1ce7c72f362d0d4a5f5     # fork master the patches were made on
+URL=https://github.com/floopflop/iptsd.git
+COMMIT=0e17523adad86335afd728e7ab79774233a26ed5   # branch sl7 of the fork: the commit that gets built
 SRC=$D/src
 # iptsd dependencies whose shared libraries must not be used: built from the wraps in src/subprojects
 # instead ('inih' is the subproject that provides INIReader).
 STATIC_DEPS=fmt,spdlog,inih
+if [ -d "$SRC/.git" ] && [ "$(git -C "$SRC" remote get-url origin 2>/dev/null)" != "$URL" ]; then
+  # a tree from before the fork (alex-lentz/iptsd with the patches applied): it stays, with the fork as its origin
+  echo "== $SRC was cloned from somewhere else; its origin is now $URL =="
+  git -C "$SRC" am --abort 2>/dev/null || true
+  git -C "$SRC" remote set-url origin "$URL"
+fi
 if [ ! -d "$SRC/.git" ]; then
-  echo "== cloning alex-lentz/iptsd =="
-  git clone -q https://github.com/alex-lentz/iptsd.git "$SRC"
+  echo "== cloning floopflop/iptsd =="
+  git clone -q "$URL" "$SRC"
 fi
 cd "$SRC"
-# the base commit is all that is needed; only fetch when the clone does not have it (offline rebuilds work)
-git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch -q origin
-git checkout -q --detach "$BASE"
-git am --abort 2>/dev/null || true
-echo "== applying $(ls "$D"/patches/*.patch | wc -l) patches =="
-# commit.gpgsign=false: with signing switched on in the user's git configuration every patch would ask for the key, or fail
-git -c user.name=installer -c user.email=installer@localhost -c commit.gpgsign=false am -q "$D"/patches/*.patch
+# the commit is all that is needed; only fetch when the clone does not have it (offline rebuilds work)
+git cat-file -e "$COMMIT^{commit}" 2>/dev/null || git fetch -q origin
+git checkout -q --detach "$COMMIT"
+echo "== iptsd $(git log -1 --format='%h (%cs) %s' | cut -c1-100) =="
 rm -rf build
 # werror=false: iptsd defaults to -Werror and LTO, and with the libraries linked statically the LTO
 # link recompiles their code under the project's flags; GCC 16 then reports a -Wstringop-overflow

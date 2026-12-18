@@ -14,6 +14,8 @@ for k in /lib/modules/*; do
 done
 (cd "$D/configs" && find . -type f | while read -r f; do rm -f "/${f#./}"; done)
 rm -f /etc/udev/rules.d/90-surface-sl7-card-reader.rules   # shipped 2026-11-12 to 13, replaced by the sleep hook sl7-card-reader.sh
+# until 2026-12-17 this installer shipped the resume unit and the daemon's earlier base a sleep hook; both come with iptsd now (ninja uninstall below)
+rm -f /etc/systemd/system/iptsd-resume.service /etc/systemd/system/*.target.wants/iptsd-resume.service /usr/lib/systemd/system-sleep/iptsd
 command -v dracut >/dev/null && dracut --regenerate-all --force   # the modules-load/modprobe/dracut files were in the initramfs too
 systemctl disable iptsd-resume.service surface-laptop-7-intel-dkms.service 2>/dev/null; rmdir /etc/systemd/system/dkms.service.d 2>/dev/null; systemctl daemon-reload; udevadm control --reload
 command -v grubby >/dev/null && grubby --update-kernel=ALL --remove-args="acpi_mask_gpe=0xAB"

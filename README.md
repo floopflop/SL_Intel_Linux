@@ -44,7 +44,7 @@ Before you start:
 | Webcam frame rate | 18.8 fps and a wrong pixel rate: the sensor runs from a 12 MHz clock, the driver only knows 19.2 MHz | Accept 12 MHz and scale both PLL multipliers (400 to 640) | `ov02c10` module |
 | Webcam trails | Flickering horizontal line fragments behind moving objects: IPU7 capture DMA does not snoop the CPU caches and the driver flushes buffers only once | Flush each buffer before it is queued and when it is dequeued | `intel-ipu7-isys` module |
 | Webcam picture | Flat, uncalibrated software ISP: vignetting, poor white balance, slow and bright exposure, noise, mains flicker bands | Lens shading from the module EEPROM, shading-aware AWB, fast exposure control with frame-length extension, anti-banding, spatial + temporal denoise, YUYV output for V4L2 apps | `libcamera/` patch + tuning |
-| Touchpad | Blinks at the end of gestures, twitchy cursor after resume, two close fingers merged, scroll too fast, no palm rejection; iptsd stopped until the next boot or resume by package updates that run `udevadm trigger`; pointer twitching at touch-down and lift-off, slow motion in steps; pointer dead, slow or scrolling while a palm rests on the pad | Tracker-level lift grace, evdev fuzz (libinput hysteresis), cluster merging in the detector, motion scaling, thresholds, libinput palm quirk, udev rule that survives `change` events; motion conditioning per contact (speed-adaptive low-pass, settling after touch-down, no motion from a leaving finger, coasting for flicks only); finger count and touch state taken from the touches that are reported, not from every contact | `iptsd/` patches + `configs/` |
+| Touchpad | Blinks at the end of gestures, twitchy cursor after resume, two close fingers merged, scroll too fast, no palm rejection; iptsd stopped until the next boot or resume by package updates that run `udevadm trigger`; pointer twitching at touch-down and lift-off, slow motion in steps; pointer dead, slow or scrolling while a palm rests on the pad | Tracker-level lift grace, evdev fuzz (libinput hysteresis), cluster merging in the detector, motion scaling, thresholds, libinput palm quirk, udev rule that survives `change` events; motion conditioning per contact (speed-adaptive low-pass, settling after touch-down, no motion from a leaving finger, coasting for flicks only); finger count and touch state taken from the touches that are reported, not from every contact | our iptsd fork (`iptsd/build.sh`) + `configs/` |
 | Keyboard dead at login screen | SAM keyboard appears ~8 s into boot, while the greeter starts | Load `surface_aggregator_registry` and `surface_hid` early | `configs/etc/modules-load.d` |
 | Keyboard, battery, power button dead for a whole boot | `surface_serial_hub: failed to setup IRQ`: when the SAM driver loads before the Lunar Lake pin controller (it does once it sits in the initramfs), its wake-GPIO lookup fails and the driver gives up instead of deferring | modprobe softdep loading `pinctrl_intel_platform` first | `configs/etc/modprobe.d` |
 | Camera gone after a DKMS build | dracut copies every out-of-tree module and its dependencies into the initramfs; the IPU7 driver then probes there without its firmware and never recovers | dracut omit list for the camera and audio modules | `configs/etc/dracut.conf.d` |
@@ -98,24 +98,25 @@ initramfs is rebuilt, and rebuild it themselves when DKMS does not. On Fedora, i
 can also pull in the newest kernel's `kernel-core` without its `kernel-modules` (through the
 `kernel-devel-matched` dependency); `install.sh deps` completes such a kernel.
 
-**Touchpad.** `iptsd/build.sh` clones the alex-lentz fork of iptsd (it carries the Sensel haptic
-touchpad support this laptop needs), applies the nineteen patches in `iptsd/patches/`, and builds it
+**Touchpad.** `iptsd/build.sh` clones our fork of iptsd, https://github.com/floopflop/iptsd
+(linux-surface's iptsd plus the work for this laptop's haptic touchpad, on its branch `sl7`), checks
+out the commit that the script names, and builds it
 with fmt, spdlog and inih from iptsd's own meson wraps, linked statically: the installed binaries
 depend only on the toolchain's runtime (glibc, libstdc++, libgcc_s). The distribution's sonames of
 two of them changed with this release (Fedora 44 to 45: fmt 11 to 12, spdlog 1.15 to 1.17; inih is
 built in as well so a future bump cannot bite), and a dynamically linked `iptsd-check-device` that no
 longer starts makes udev silently stop
 requesting the iptsd service, which leaves the touchpad in the firmware's raw mouse mode (see
-Troubleshooting). The ninth patch makes iptsd's udev rule match `change` events too: udev rebuilds a
+Troubleshooting). The fork's udev rule matches `change` events too: udev rebuilds a
 device's properties from the matching rules at every event, so after a bare `udevadm trigger` (the
 udisks2 and nvme-cli package scriptlets run one at every update) the touchpad's hidraw node lost its
 systemd tag, systemd stopped the iptsd service bound to it, and nothing started it again before the
 next boot. `install.sh iptsd` installs everything to `/usr/local` together with the tuned configuration
-(`configs/etc/iptsd.d/`), the libinput palm quirk, a udev rule that keeps libinput's hysteresis margin
-across `change` events, and a service that restarts iptsd after resume (the
-touchpad firmware falls back to its native mode after sleep), rebuilding first when the built tree is
+(`configs/etc/iptsd.d/`), the libinput palm quirk and a udev rule that keeps libinput's hysteresis margin
+across `change` events, rebuilding first when the built tree is
 missing, still linked dynamically, has lost its libraries, or was configured by another meson
-version. GNOME users may also want click-method `fingers` and tap-to-click.
+version. The service that restarts iptsd after resume (the touchpad firmware falls back to its native
+mode after sleep) is part of the fork and is installed, enabled, with it. GNOME users may also want click-method `fingers` and tap-to-click.
 
 **Webcam.** `libcamera/libcamera-0.7.2-sl7.patch` is a patch against libcamera 0.7.2 (the version
 in Fedora 44 and 45). On Fedora, `libcamera/fedora-rpm.sh` rebuilds the distribution's source package with
@@ -442,6 +443,6 @@ Copyright (C) 2026 the contributors to this repository.
 `docs/engineering-log.md` is the day-by-day record with measurements, dead ends and the reasoning
 behind each value above. The SAM and audio fixes come from nierdal's bring-up report in linux-surface issue #1710
 (https://github.com/linux-surface/linux-surface/issues/1710), which is not redistributed here. Credits: nierdal (issue #1710 fixes), alex-lentz
-(iptsd fork with Sensel touchpad support), Christian Schaller (software ISP lens shading port).
+(his iptsd fork with Sensel touchpad support was the base of the touchpad work until 2026-12-17), Christian Schaller (software ISP lens shading port).
 The libcamera and iptsd changes were developed with the help of an AI coding assistant (Claude)
 and reviewed and tested on this hardware.

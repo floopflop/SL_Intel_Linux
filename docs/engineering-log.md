@@ -2143,3 +2143,67 @@ are "already installed" with the number fwupd shows for the device (11650497, 65
 supported devices found"; nothing was staged by it. `firmware/tests/check.py` with the pack: 126 checks.
 Not checked: an update through the new archives (there is none to make), so the history line of a real
 update is still to be seen. The three entries in fwupd's history keep their label.
+
+## 2026-12-17: iptsd comes from a fork of our own; Alex Lentz's four commits checked and replaced
+
+The patch directory had outgrown itself: 20 patches, +3,212/-152 lines in 27 files, on a base of about 11,200
+lines of C++. `build.sh` cloned alex-lentz/iptsd at build time, a repository we do not control, whose master
+has not moved since 2026-07-16 and which GitHub does not list as a fork of linux-surface/iptsd (no pull
+request can go upstream from it). linux-surface had moved on to v3.1.1 (2026-10-18: ten commits of linter
+fixes, meson warnings, new wraps, CI). `sl7-settings` and `sl7-touchpad` depend on what only the patches
+provide.
+
+Now: https://github.com/floopflop/iptsd, a GitHub fork of linux-surface/iptsd. Its `master` is upstream's;
+the work is on branch `sl7`, 22 commits on upstream 9c7a554, and `iptsd/build.sh` builds the commit it names
+(0e17523). `iptsd/patches/` is gone from this repository.
+
+First the 20 patches were put on upstream master with Alex's four code commits below them (three conflicts,
+all against upstream's formatting pass; old tree to new, file by file, is exactly upstream's own change).
+Then his commits were looked at one by one, on the three recordings in `captures/` (feel, flick, palm):
+- Click (0x94 report, bit 1 of byte 2, to `on_button`; and a route for a HID button report of its own). The
+  0x94 bit equals the `pressed` byte of the 0x96 block, which patch 13 parses, in all 29,808 frames (83
+  transitions). The other route matches report 128, the Mouse collection of the descriptor: the firmware's
+  mouse mode. In 29,809 reads with iptsd running it never arrived.
+- Sleep hook (`udevadm trigger --action=add` after resume) and `Restart=on-failure`. What brings the pad back
+  after a suspend here is this repository's `iptsd-resume.service`, which restarts the instance that is still
+  running; an add event does nothing to an active unit. 86 resumes since Dec 1 in the journal, no failed start,
+  no restart by systemd.
+- "changes": a ceiling of 0.15 (of the diagonal: 2.2 cm in one frame) on frame-to-frame matches in the tracker.
+  Patches 03 and 16 had already rewritten the code around it. With the ceiling off, feel and flick give the
+  same output; the palm recording differs in three palm phases, not for the better with the ceiling
+  (palm-press: 8 touches and 6.8 mm of reported travel against 6 and 0.7 mm).
+- Button debounce and a palm check on the button. `ButtonDebounceMs = 0` gives the same output on all three
+  recordings: the shortest gap between two button transitions is 152 ms (the firmware has its own hysteresis,
+  110/55 g). The palm check only acts with `DisableOnPalm`, which nothing here sets.
+
+Decision (the user): rebuild the branch without his commits and do it ourselves.
+- The click: a first commit of our own, report type `ForceButton = 0x96`, `parse_force_button`, the button
+  to `on_button`. Upstream alone reports no press on the recordings; upstream with that commit reports the
+  5 of the feel and the 37 of the palm recording. Patch 13 adds `on_click` in the same function.
+- Resume: a second commit puts `iptsd-resume.service` into iptsd, installed enabled (links in the four
+  `*.target.wants` directories, which takes meson 0.61), with `Restart=on-failure` in `iptsd@.service`.
+  No sleep hook.
+- Gone: the 0x94 hook, the button-report route, the debounce (`ButtonDebounceMs` is no setting any more: out
+  of the shipped configuration and of `sl7-settings`), the palm check on the button.
+- Kept: the tracker's ceiling, which arrives with our tracker commit now and is credited to him there. Taking
+  it out changes what happens under a palm, and that is for the pad to decide.
+The 20 patches were not replayed by hand: each old commit's tree was taken as it was, his code taken out of
+it by the same edits each time, and the result committed with the old message and date. The branch ends at
+exactly the tree that the same edits make of the old tip.
+
+Checks, all without the pad: each of the 22 commits builds. The tip against the old patched tree: `iptsd-replay`
+and the daemon's touch output (touchsim) byte for byte the same on all three recordings; touchunit, reconfig
+(without its two debounce lines) and livereload pass with the same output. `build.sh` from nothing and on a
+copy of the old source tree (origin alex-lentz: it is pointed at the fork) both build 0e17523, and that binary
+replays the same.
+
+This repository, on branch `iptsd-fork-testing`: `build.sh` as above; `install.sh iptsd` no longer installs
+its own `/etc/systemd/system/iptsd-resume.service` (it would hide the unit that iptsd brings) and removes
+that copy and the old sleep hook `/usr/lib/systemd/system-sleep/iptsd` where an earlier install left them;
+`status` says whether `suspend.target` wants `iptsd-resume.service`; `uninstall.sh` and `tools/report.sh`
+follow.
+
+Not yet on a pad: the click from 0x96, a suspend and resume with the unit that iptsd installs, the button
+without the debounce. Going back: `git checkout main` and `sudo ./install.sh iptsd` (the checkout makes
+`build.sh` and the patches newer than the binary, so it rebuilds). Where `iptsd/src` was first cloned by this
+branch it holds only the fork, which does not have the old base commit: delete `iptsd/src` before that.

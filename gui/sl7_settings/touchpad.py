@@ -1,7 +1,7 @@
 """The touchpad's settings: the configuration files of iptsd.
 
 iptsd reads /etc/iptsd.conf and then /etc/iptsd.d/*.conf in the order of their names, and applies a change
-to any of them while it runs (iptsd/patches/0020). This program only writes the last of them,
+to any of them while it runs (our fork, floopflop/iptsd). This program only writes the last of them,
 99-zz-touchpad-settings.conf, which `sudo ./install.sh iptsd` makes writable for the administrators' group
 and which tools/sl7-touchpad writes as well. It holds only what was changed: a value that is put back to
 what the other files say is taken out again, so the defaults of the repository keep applying to it.

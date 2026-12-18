@@ -109,8 +109,6 @@ TOUCHPAD = Page(
               lo=0, hi=100, step=5, unit="mm/s", default=0),
             S("LiftGraceMs", "Lift delay", "How long a contact that disappeared is held before it is reported lifted. "
               "It bridges frames in which a finger blinks", section=T, lo=0, hi=100, step=2, unit="ms", default=0),
-            S("ButtonDebounceMs", "Button debounce", "Shortest time between a press and a release", section=T, lo=0,
-              hi=100, step=5, unit="ms", default=25),
         )),
         Group("Palms and thumbs", expander="What counts as a palm", card="Detection", settings=(
             S("ClickPalmSize", "Palm size for clicks", "A contact longer than this cannot click", section=T, lo=1.5,
