@@ -2,7 +2,7 @@
 
 A Setting names one value of one backend (touchpad, speakers, camera) and says how it is shown. Nothing here
 knows where a value is stored; that is the backend's business (touchpad.py, speakers.py, camera.py).
-The numbers behind the ranges and defaults are explained in the README ("Tuning knobs"), in
+The numbers behind the ranges and defaults are explained in
 configs/etc/iptsd.d/99-surface-laptop-7-touchpad.conf and in docs/engineering-log.md.
 """
 from dataclasses import dataclass, field

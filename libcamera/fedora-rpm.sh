@@ -1,6 +1,8 @@
 #!/bin/bash
 # Fedora: rebuild the distribution's libcamera 0.7.2 source package with the Surface Laptop 7
 # software-ISP patch, as a normal user. Then: sudo ../install.sh libcamera
+# Credit for the software ISP lens shading port in the patch: Christian Schaller,
+# https://blogs.gnome.org/uraeus/2026/10/15/aiandreverseengineerhardware/
 # Needs: dnf download/builddep plugins and the libcamera build dependencies
 # (sudo dnf install rpm-build rpmdevtools 'dnf5-command(builddep)' 'dnf5-command(download)' && sudo dnf builddep libcamera).
 set -euo pipefail

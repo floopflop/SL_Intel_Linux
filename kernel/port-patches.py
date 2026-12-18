@@ -1,7 +1,9 @@
 #!/usr/bin/python3 -I
 """Apply the Surface Laptop 7 (Intel) fixes to pristine kernel sources.
 Usage: port-patches.py <src-root>   (src-root holds drivers/..., sound/... as fetched by build.sh)
-Edits are anchor based so they survive line-number drift between stable releases."""
+Edits are anchor based so they survive line-number drift between stable releases.
+The SAM and audio fixes (1 and 3) come from nierdal's bring-up report in linux-surface issue 1710:
+https://github.com/linux-surface/linux-surface/issues/1710#issuecomment-5048324568"""
 import sys, os
 root = sys.argv[1]
 
