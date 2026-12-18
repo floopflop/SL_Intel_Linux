@@ -75,11 +75,14 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
 
 - `fetch-sources.sh` downloads the driver files of the four modules from kernel.org, for the kernel
   being built for. `KERNEL_TAG=vX.Y.Z` overrides the tag.
+- When kernel.org does not answer, it builds from the sources an earlier kernel of the same series
+  (7.3.x) left in `/var/cache/surface-laptop-7-intel`. `status` names such a kernel;
+  `sudo ./install.sh kernel` builds it from its own sources.
 - `port-patches.py` applies the fixes as anchored edits: they survive line drift between releases and
   fail loudly when the code they patch has changed.
-- DKMS rebuilds and signs the modules at every kernel update (needs the network). Without DKMS, run
-  `sudo ./install.sh kernel` after each kernel update; those modules are unsigned, so Secure Boot
-  must be off.
+- DKMS rebuilds and signs the modules at every kernel update (the first kernel of a series needs
+  the network). Without DKMS, run `sudo ./install.sh kernel` after each kernel update; those
+  modules are unsigned, so Secure Boot must be off.
 - The modules are built out of tree and take precedence over the distribution's copies;
   `uninstall.sh` returns to those.
 
@@ -199,7 +202,7 @@ messages: `journalctl -kb`.
 | Camera missing; `ipu7_fw.bin failed` early in the log | The IPU7 driver was loaded from the initramfs | The same |
 | Modules fail with `Unknown symbol` | A kernel without its `kernel-modules` (Fedora: installing `dkms` can pull in a new `kernel-core` alone) | `sudo ./install.sh deps`, then reboot |
 | `version magic` errors | Modules built for another kernel | `sudo ./install.sh kernel` |
-| DKMS did not build for a new kernel | No network, or no kernel.org tag yet, when the kernel was installed | Retried at the next boot; `sudo ./install.sh kernel` builds right away |
+| DKMS did not build for a new kernel | The first kernel of a series (7.4.0) was installed without network, or before kernel.org had its tag | Retried at the next boot; `sudo ./install.sh kernel` builds right away |
 | `module verification failed` and the modules do not load | The MOK key is not enrolled | Redo the enrolment (Install). `sudo ./install.sh status` shows which keyring holds the key |
 | `status` says `NOT VERSION-LOCKED` or `DISTRIBUTION BUILD` | A dnf version lock on the patched libcamera or VTE is gone | `sudo dnf versionlock add <names>` as `status` prints it, or `sudo ./install.sh libcamera` / `vte` again |
 | Battery drains with the lid closed; every `post` line in the suspend log says `s0ix=0s` | The processor never reaches deep idle. On the 15-inch: the microSD reader (`pcieport 0000:00:1c.4: retraining failed` in the log) | `sudo ./install.sh configs` installs the sleep hook |

@@ -487,6 +487,10 @@ cmd_status() {
   if ! command -v dkms >/dev/null; then echo "  dkms: not installed (modules must be rebuilt by hand after kernel updates)"
   elif grep -q "$DKMS_NAME" <<<"$ds"; then grep "$DKMS_NAME" <<<"$ds" | sed 's/^/  dkms: /'
   else echo "  dkms: installed, modules not registered (run: sudo ./install.sh kernel)"; fi
+  # kernel/fetch-sources.sh leaves a note when kernel.org did not have or did not deliver a kernel's own sources
+  local note; for note in "${SOURCE_CACHE:-/var/cache/$DKMS_NAME}"/substituted/*; do
+    [ -f "$note" ] && [ -d "/lib/modules/${note##*/}" ] || continue
+    echo "  kernel ${note##*/}: modules built from $(head -1 "$note"); from its own: sudo ./install.sh kernel"; done
   if grep -q 'surface_serial_hub.*failed to setup IRQ' <<<"$klog"; then
     echo "  SAM: controller probe FAILED this boot (keyboard/battery dead; README, Troubleshooting)"
   elif ls /sys/bus/surface_aggregator/devices 2>/dev/null | grep -q .; then echo "  SAM: controller up ($(ls /sys/bus/surface_aggregator/devices | wc -l) devices)"

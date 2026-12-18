@@ -2400,3 +2400,69 @@ The header differs from the one the installed plugin was built with in its comme
 `--describe` prints the same from a header as from its JSON. A harness compiled with 3074's header passes
 the 58 checks too. So there is nothing to install on this machine.
 Not tried: a real download through the new `build` (the branch ran with a pack that was unpacked already).
+
+## 2026-12-18 afternoon: a kernel whose sources kernel.org does not deliver is built from the cached sources of its series
+
+How it was: DKMS runs `kernel/fetch-sources.sh` while a kernel package is installed. A new kernel has a new
+tag, the cache (`/var/cache/surface-laptop-7-intel/<tag>`) served that exact tag only, and when kernel.org
+did not answer the three tries of the tag check the script ended: no modules for that kernel, so no keyboard
+at its first boot, until `surface-laptop-7-intel-dkms.service` had built them after the network came up.
+
+What the cache says about how much a patch level matters to these 64 files:
+
+| from | to | files that differ | lines |
+|---|---|---|---|
+| v7.2.13 | v7.2.15 | 0 | 0 |
+| v7.3.3 | v7.3.9 | 3 | 5 |
+| v7.3.8 | v7.3.9 | 0 | 0 |
+| v7.2.15 | v7.3.3 | 3 | (another series) |
+
+The five lines of 7.3: three in the node list of a Surface Pro in `surface_aggregator_registry.c` (two entries
+out, one in; not the group this machine uses), one `ipu7_fw_isys_release()` added in `ipu7-isys.c`, one pointer
+set to NULL in `soc_sdw_rt711.c`.
+
+Now (`fetch-sources.sh`): when kernel.org does not answer the tag check, or the tag is there and a file does
+not come, the kernel is built from another patch level of the same series that is in the cache: the newest one
+at or below the kernel's, else the closest above it (`cached_neighbour`). Never another series, as before. A
+tag asked for with `KERNEL_TAG` is not replaced. Without anything of the series in the cache it ends as before.
+
+- It says so in three places: a WARNING in the build's output, a note `substituted/<kernel version>` in the
+  cache ("v7.3.8 sources (kernel.org did not answer, 2026-12-18)"), and a line of `install.sh status` for every
+  installed kernel that has such a note. The note goes when that kernel is built from its own tag again
+  (`sudo ./install.sh kernel`). Nothing rebuilds by itself.
+- The note is also written in the case that existed before, a tag that kernel.org does not have yet (404) and
+  the step down to the previous patch level: that kernel's modules are from another patch level too.
+- File fetches have timeouts now (`--connect-timeout 15 -m 30`). They had none: a connection that stalls would
+  have held the kernel update and the cached sources would never have been reached.
+- A fetched tree gets its name in the cache only when the copy is whole (`<tag>.new`, then renamed): other
+  kernels may now be built from it.
+
+Tested on copies of `kernel/` with a cache of their own and a stand-in `curl` (no connection; a tag check that
+answers and files that do not come; a tag that answers 404):
+
+| case | result |
+|---|---|
+| no connection, cache v7.3.8, kernel 7.3.9 | v7.3.8, note written; the tree is v7.3.8 with the fixes applied |
+| then v7.3.9 in the cache | v7.3.9, the note is gone |
+| no connection, cache v7.2.15 only | ends with exit 1, no sources |
+| cache v7.3.3 and v7.3.6: kernels 7.3.5, 7.3.7, 7.3.2 | v7.3.3, v7.3.6, v7.3.3 |
+| tag check answers, files do not come | "fetch failed", then v7.3.8, note with that reason |
+| v7.3.10 answers 404, v7.3.9 cached | v7.3.9, note "kernel.org had no v7.3.10 yet" |
+| v7.3.10 answers 404, then no connection, cache v7.3.8 | v7.3.8 |
+| `KERNEL_TAG=v7.3.9`, no connection or files that do not come | ends with exit 1 |
+| cache v7.3 for kernel 7.3.1; cache v7.3.3 for kernel 7.3.0 | v7.3; v7.3.3 |
+| `v7.3.9.new`, `v7.3-rc5`, `v7.30.1`, `v7.2.15` in the cache | not taken; exit 1 unless a real 7.3 tree is there |
+| the real cache as an ordinary user, kernel 7.3.10 | v7.3.9 (no note: the cache is root's) |
+
+With the real things:
+
+- The three installed kernels (7.3.6, 7.3.8, 7.3.9) from the real cache: the new script's tree and output are
+  the old script's, byte for byte.
+- An empty cache and the real kernel.org, kernel 7.3.9: 20 s, the 64 files are the ones in the real cache, no
+  `.new` left, no note.
+- The four modules for the running 7.3.9 kernel compile from v7.3.8 and from v7.3.3 sources with no connection
+  (make exit 0, vermagic 7.3.9; the one warning, pahole's version, is there with v7.3.9 sources too). They were
+  not loaded.
+
+Not tested: the script under DKMS as root, and a real outage. DKMS runs its own copy in
+`/usr/src/surface-laptop-7-intel-1.0`, which is the old script until `sudo ./install.sh kernel` has run.
