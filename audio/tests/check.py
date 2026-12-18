@@ -1,10 +1,11 @@
 #!/usr/bin/python3 -I
 """Check the compiled plugin against Microsoft's numbers, offline (no sound device is touched).
 
-    check.py <SurfaceAPO_xxxx.json> <harness binary>
+    check.py <tuning> <harness binary>
 
-The reference is computed here from the JSON with complex arithmetic; the plugin is driven by
-tests/harness.c with sine waves and hostile signals. Covered:
+<tuning> is what the harness was compiled with: a header of ours (tuning/SurfaceAPO_xxxx.h) or
+Microsoft's SurfaceAPO_xxxx.json. The reference is computed here from its numbers with complex
+arithmetic; the plugin is driven by tests/harness.c with sine waves and hostile signals. Covered:
   1. small-signal response of the whole chain, both channels, at several volumes, with Microsoft's
      high-passes and with our substitute
   2. the static curve of each compressor band
@@ -27,8 +28,8 @@ spec.loader.exec_module(gt)
 
 FS = 48000
 SUB_HP_HZ = 35.0
-json_path, harness = sys.argv[1], sys.argv[2]
-T = gt.Tuning(json_path)
+tuning_path, harness = sys.argv[1], sys.argv[2]
+T = gt.load(tuning_path)
 fails = 0
 
 

@@ -2358,3 +2358,45 @@ What is left against the ceiling is one phase of one recording, palm-press on 20
 travel with it, 0.7 mm without), whose cause was not traced. Not recorded, only reckoned: the ceiling is 18 mm
 to the side, so two fingers side by side that are closer than that are not told apart by it; and it is 12 mm
 up or down, which a flick 1.4 times as fast as the fastest one here would reach.
+
+## 2026-12-18 afternoon: the speaker tuning's numbers are in the repository; installing the speakers downloads nothing
+
+Until now `./install.sh audio` downloaded Microsoft's driver pack, 0.9 GB, for one file of 107 KB in it
+(`SurfaceAPO_<subsystem>.json`), out of which `gen-tuning.py` made a header of 8 KB that was thrown away
+with the cache. What was wrong with that, apart from the size: `fetch-tuning.py` takes the newest pack on
+Microsoft's page and nothing compares it with anything, so a later pack with another tuning would have been
+built and installed without a word (`tests/check.py` checks the plugin against whatever JSON arrived); and
+the pack we tuned and measured with existed here in one copy, in `~/.cache`.
+
+Decision (the user): the header goes into the repository. Not Microsoft's file: the numbers the plugin
+needs from it, in the form it is compiled with, like the click thresholds of 2026-12-11. They are
+Microsoft's and the README says so ("not ours to license").
+
+- `audio/tuning/SurfaceAPO_3072.h` and `SurfaceAPO_3074.h`, written by `gen-tuning.py` from the two JSON
+  files of `SurfaceLaptop7withIntel_Win11_26100_26.114.42377.0.msi` (tunings "830_QUN_C V4.2" and
+  "830_QUN_D V4.2").
+  Each carries the SHA-256 of its JSON (`TUN_SOURCE_SHA256`): 3072 is `1876fddd...8af7a287`, 3074 is
+  `7495d9a9...904b5a52`.
+- `gen-tuning.py` reads its own headers back (`from_header`, `load`), so `--describe` and the tests work
+  without the JSON. `--verify JSON HEADER` says whether the header is what that JSON gives: it writes the
+  header again and compares the bytes, then reads the header back and compares the numbers with the JSON's.
+  A header from another file is named as such by its hash.
+- `audio/install.sh`: `build` takes `tuning/SurfaceAPO_<subsystem>.h` for the machine's audio subsystem,
+  compiles with it and runs `tests/check.py` against it. curl and 7z are no longer asked for. A model
+  without a header gets the old way: the pack from Microsoft, the JSON, a header in the cache.
+- `tests/check.py` takes either form.
+
+Checked here, with the real `build` of the installer in a cache of its own (nothing installed, the sound
+server not touched):
+
+| | checks | plugin (SHA-256) |
+|---|---|---|
+| with the header of the repository | 58 passed | `4027d052...6da5b0bd` |
+| without a header, from the JSON | 58 passed | the same |
+| the plugin that is installed (built 2026-12-11 from the JSON) | | the same |
+
+The header differs from the one the installed plugin was built with in its comment and the hash line only.
+`--verify` passes for both headers and fails, naming the two hashes, for 3072's header against 3074's JSON;
+`--describe` prints the same from a header as from its JSON. A harness compiled with 3074's header passes
+the 58 checks too. So there is nothing to install on this machine.
+Not tried: a real download through the new `build` (the branch ran with a pack that was unpacked already).

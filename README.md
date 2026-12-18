@@ -33,7 +33,7 @@ The parts, one by one:
 | `sudo ./install.sh iptsd` | The touchpad daemon and `sl7-touchpad` |
 | `sudo ./install.sh libcamera` | Patched libcamera 0.7.2 and the camera tuning |
 | `sudo ./install.sh gui` | `sl7-settings`, the settings window |
-| `./install.sh audio` | Optional, per user, no sudo: Microsoft's speaker tuning (downloads 0.9 GB once) |
+| `./install.sh audio` | Optional, per user, no sudo: Microsoft's speaker tuning, run by PipeWire |
 | `sudo ./install.sh vte` | Optional, Fedora: touchpad scrolling in terminal programs |
 | `./install.sh status` | Nothing: reports what is installed and active (no root) |
 
@@ -105,8 +105,10 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
 ### Speakers (`audio/`, optional, per user)
 
 - On Windows the speakers run through Microsoft's "Surface APO". Its tuning is a JSON file in the
-  Surface driver pack, which `fetch-tuning.py` downloads to `~/.cache/sl7-driverpack`. Microsoft's
-  files are not in this repository.
+  Surface driver pack. `tuning/` holds its numbers as the plugin is compiled with them, so nothing
+  is downloaded.
+- `gen-tuning.py` made those headers; `--verify` compares one with the JSON. `fetch-tuning.py` gets
+  the JSON from Microsoft (0.9 GB): for a model without a header, or to check against a newer pack.
 - `sl7_speaker.c` is a LADSPA plugin that runs the same chain: correction EQ, a bass and treble lift
   that grows as the volume drops, a 4-band compressor, narrow-band limiters, a look-ahead limiter.
 - `tests/check.py` compares the built plugin with the JSON; a plugin that fails is not installed.
@@ -239,7 +241,8 @@ GPL-2.0-or-later (`LICENSE`), except where a patch follows the code it modifies:
 - `kernel/`: GPL-2.0-only, like the kernel files.
 - `libcamera/libcamera-0.7.2-sl7.patch`: LGPL-2.1-or-later, like libcamera.
 
-The speaker tuning is Microsoft's: it is downloaded from Microsoft and not redistributed here.
+The numbers in `audio/tuning/` are Microsoft's speaker tuning, taken from the Surface driver pack:
+they are not ours to license. Microsoft's files themselves are not in this repository.
 Copyright (C) 2026 the contributors to this repository.
 
 ## More

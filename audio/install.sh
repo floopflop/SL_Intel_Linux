@@ -1,7 +1,7 @@
 #!/bin/bash
 # Speaker processing for the built-in speakers: Microsoft's own tuning, run by PipeWire.
 # Run as your own user (PipeWire, WirePlumber and their settings are per user). No root needed.
-#   ./audio/install.sh            fetch the tuning, build, test, install, switch the speakers over
+#   ./audio/install.sh            build, test, install, switch the speakers over
 #   ./audio/install.sh status     what is active
 #   ./audio/install.sh remove     back to the stock speaker path
 #   ./audio/install.sh set NAME VALUE   change a control of the running filter until the next restart, e.g.
@@ -9,8 +9,10 @@
 # Running it again keeps what you changed in the tuning file and the volume you had.
 #
 # What it sets up (docs/engineering-log.md, 2026-12-10, has the reasoning):
-#   - sl7_speaker.so, a LADSPA plugin built here from Microsoft's SurfaceAPO_<model>.json (downloaded from
-#     Microsoft, kept in ~/.cache/sl7-driverpack, never part of this repository)
+#   - sl7_speaker.so, a LADSPA plugin built here with the numbers of Microsoft's tuning for this model
+#     (tuning/SurfaceAPO_<model>.h, made by gen-tuning.py from the SurfaceAPO_<model>.json of the Surface
+#     driver pack; nothing is downloaded. A model without a header there gets the pack from Microsoft:
+#     0.9 GB, kept in ~/.cache/sl7-driverpack)
 #   - a PipeWire sink "Surface Laptop Speakers" that runs the plugin and feeds the real speaker sink;
 #     WirePlumber creates it whenever the speaker sink exists and hides the raw sink from applications
 #   - two mixer settings on the sound card: the DSP's generic speaker compressor off (the plugin has
@@ -195,15 +197,29 @@ for o in json.load(sys.stdin):
   else echo "could not set sl7:$1 on the running filter (pw-cli failed)"; exit 1; fi
 }
 
+# The model, as the tuning files are named after it: the PCI subsystem device of the audio controller
+# (3072 is the 13.8" laptop). Empty when there is no such device.
+subsystem() { local s; s=$(cat /sys/bus/pci/devices/0000:00:1f.3/subsystem_device 2>/dev/null) || s=; s=${s#0x}; echo "${s^^}"; }
+
 build() {
   command -v gcc >/dev/null || { echo "gcc is needed (sudo ./install.sh deps)"; exit 1; }
-  local json; json=$("$D/fetch-tuning.py")
+  # What the plugin is compiled with and tested against: this model's header in the repository, or, for
+  # a model that has none, the JSON out of Microsoft's driver pack (which is then downloaded).
+  local tuning; tuning=$D/tuning/SurfaceAPO_$(subsystem).h
   mkdir -p "$BUILD"
-  "$D/gen-tuning.py" "$json" "$BUILD/tuning.h"
+  if [ -f "$tuning" ]; then
+    cp "$tuning" "$BUILD/tuning.h"
+  else
+    echo "no tuning for this model in $D/tuning (audio subsystem '$(subsystem)'): fetching Microsoft's driver pack"
+    command -v curl >/dev/null || { echo "curl is needed to download it (sudo ./install.sh deps)"; exit 1; }
+    command -v 7z >/dev/null || command -v 7zz >/dev/null || command -v 7za >/dev/null || { echo "7z is needed to unpack it (Fedora: sudo dnf install 7zip)"; exit 1; }
+    tuning=$("$D/fetch-tuning.py")
+    "$D/gen-tuning.py" "$tuning" "$BUILD/tuning.h"
+  fi
   gcc -std=gnu11 -O2 -Wall -Wextra -fPIC -shared -fvisibility=hidden -I"$BUILD" -I"$D" -o "$BUILD/sl7_speaker.so" "$D/sl7_speaker.c" -lm
   gcc -std=gnu11 -O2 -Wall -Wextra -I"$BUILD" -I"$D" -o "$BUILD/harness" "$D/tests/harness.c" -lm
   echo "testing the plugin against the tuning (offline, about half a minute)..."
-  if ! "$D/tests/check.py" "$json" "$BUILD/harness" > "$BUILD/check.log" 2>&1; then
+  if ! "$D/tests/check.py" "$tuning" "$BUILD/harness" > "$BUILD/check.log" 2>&1; then
     grep -E 'FAIL|FAILED' "$BUILD/check.log" || tail -5 "$BUILD/check.log"
     echo "the plugin does not reproduce the tuning; not installing (full report: $BUILD/check.log)"; exit 1
   fi
@@ -321,8 +337,7 @@ EOF
 }
 
 cmd_install() {
-  for t in pw-dump pw-cli pactl amixer python3 gcc curl; do command -v "$t" >/dev/null || { echo "$t is needed (sudo ./install.sh deps installs what this needs on Fedora)"; exit 1; }; done
-  command -v 7z >/dev/null || command -v 7zz >/dev/null || command -v 7za >/dev/null || { echo "7z is needed to unpack Microsoft's driver pack (Fedora: sudo dnf install 7zip)"; exit 1; }
+  for t in pw-dump pw-cli pactl amixer python3 gcc; do command -v "$t" >/dev/null || { echo "$t is needed (sudo ./install.sh deps installs what this needs on Fedora)"; exit 1; }; done
   have_card || { echo "no $CARD sound card with '$DRC_SWITCH': this is for the Surface Laptop 7 with Intel on the SOF SoundWire driver"; exit 1; }
   [ -f /usr/share/wireplumber/scripts/node/software-dsp.lua ] || { echo "this WirePlumber has no software-DSP hook (needs 0.5 or later)"; exit 1; }
   local raw; raw=$(raw_sink 2>/dev/null) || raw=

@@ -6,8 +6,12 @@
 Microsoft publishes the Windows drivers for the Surface Laptop 7 with Intel as one MSI. Among them is
 the "Surface APO" extension with one SurfaceAPO_<subsystem>.json per model: the speaker tuning that
 gen-tuning.py reads. This script downloads the MSI (about 0.9 GB) into the cache directory, pulls the
-JSON files out and prints the path of the one for this machine. Nothing here is redistributed: the
-files stay in ~/.cache/sl7-driverpack and are not part of the repository.
+JSON files out and prints the path of the one for this machine. The files stay in
+~/.cache/sl7-driverpack: Microsoft's files are not part of the repository.
+
+Installing does not need this for a model whose numbers are in the repository already
+(tuning/SurfaceAPO_<subsystem>.h, made from these files by gen-tuning.py). It is for a model that has
+no header there, and for making or checking the headers against a pack.
 
 Needs 7z (Fedora: dnf install 7zip) and curl.
 """
