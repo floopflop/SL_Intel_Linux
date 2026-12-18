@@ -2207,3 +2207,56 @@ Not yet on a pad: the click from 0x96, a suspend and resume with the unit that i
 without the debounce. Going back: `git checkout main` and `sudo ./install.sh iptsd` (the checkout makes
 `build.sh` and the patches newer than the binary, so it rebuilds). Where `iptsd/src` was first cloned by this
 branch it holds only the fork, which does not have the old base commit: delete `iptsd/src` before that.
+
+## 2026-12-18: the fork on the pad; `main` builds from it
+
+On the machine (the user ran it, 09:34): `git checkout iptsd-fork-testing`, `sudo ./install.sh iptsd`,
+`sudo ./install.sh gui`. This is the upgrade path, on a machine with the old install: `build.sh` found the
+source tree that was cloned from alex-lentz/iptsd, pointed it at the fork and built 0e17523; the installer
+took `/etc/systemd/system/iptsd-resume.service` with its links and the sleep hook
+`/usr/lib/systemd/system-sleep/iptsd` away. Afterwards the unit comes from `/usr/lib/systemd/system` with its
+four `*.target.wants` links, the installed configuration has no `ButtonDebounceMs`, and `status` says
+"touchpad after resume: iptsd is restarted (iptsd-resume.service)".
+
+The user, about ten minutes later: "Everything on the touchpad seems to work." That covers the click, which
+now comes from the 0x96 report alone, and the button without the debounce, for as long as that was.
+
+Resume with the unit that iptsd installs, twice that morning (09:36:29 and 09:38:29): `iptsd-resume.service`
+starts once `suspend.target` is reached, after the user session is thawed, stops and starts
+`iptsd@dev-hidraw3.service` and is finished 0.18 and 0.17 s later; the new daemon says "Running in Touchpad
+mode", and at the first touch after the first resume "The firmware reports click thresholds of 110 g (press)
+and 55 g (release)".
+
+Then (the user: merge and push) `main` was moved forward to the branch, 95e3bc2 to dbec3ba, and the branch
+`iptsd-fork-testing` was removed here and on GitHub. Where a source tree was first cloned from the fork, going
+back to a commit before dbec3ba needs `iptsd/src` deleted first: the fork does not have the old base commit.
+
+Still open from the entry of 2026-12-17: the tracker's ceiling of 0.15 (out or in is for the pad to decide,
+under a palm), and the test programs in `~/.cache/sl7-re/scripts` (reconfig.cpp sets the debounce that is gone;
+simrun.sh and unit.sh name spdlog 1.15.3, the fork's wrap is 1.17.0).
+
+## 2026-12-18: a suspend by command that woke after 7 s, a lid opening that was slow to show a picture; not the touchpad
+
+Both seen by the user during the test above, minutes after the new iptsd was installed, hence the question.
+
+`systemctl suspend` at 09:36:20 with the lid open: suspend entry 09:36:22, exit 09:36:29.
+`/var/log/sl7-suspend.log`: `slept=7s s0ix=4s`, irq 14 (the GPIO controller INTC105D), `fired=BAT1+1`: the
+battery, through the embedded controller's wake signal, and no other source. That is the wake of "Sleep is
+not quiet" in the README. With the lid closed logind puts the laptop back to sleep 25 s later; with the lid
+open nothing does. The same short wakes with the old daemon: 2026-11-20 08:21 (14 s, `BAT1+2`) and 2026-12-13
+15:24 (8 s, `BAT1+2`). It was the first suspend asked for with `systemctl` in the journal since Nov 1; the
+eight other requests by a client came from GNOME's power daemon (gsd-power).
+
+Lid closed at 09:36:59, suspend entry 09:37:00, lid opened and back at 09:38:29; the user: "it took quite a
+while to get output". `slept=89s s0ix=86s`: all but 3 s of the cycle in deep idle (over the 65 resumes in
+the log where the lid fired, that difference is 1 to 19 s, median 6). "PM: resume devices took 0.846 seconds",
+the user session thawed 0.1 s after "PM: suspend exit", the password was accepted 6 s after that. So the wait
+was before the machine woke, not while it resumed. `fired=BAT1+1,gpe2E+1,PNP0C0D:00+1,sci+1,gpio-keys.4.auto+1`,
+and logind has "Power key pressed short" next to "Lid opened": the power button fired in this cycle, as in 1
+of those 65 resumes. That fits a lid opening that did not wake the machine and a press of the button that
+did, but the log has no order for the two (the journal's times are those of the thaw), and the user did not
+say whether the button was pressed.
+
+Nothing of iptsd runs on the way into sleep, and nothing of it is in the path of a wake: its unit starts after
+the session is thawed. Not known: why the lid did not wake the machine at once this time, if that is what
+happened.
