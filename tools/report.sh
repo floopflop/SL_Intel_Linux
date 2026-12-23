@@ -29,6 +29,9 @@ sec "touchpad"; systemctl list-units --plain --no-legend 'iptsd@*.service' 2>/de
 echo "binary: $(command -v iptsd || echo missing)"; ldd "$(command -v iptsd 2>/dev/null)" 2>/dev/null | grep -E 'not found|libfmt|libspdlog|libINIReader|libinih' | sed 's/^/  dynamic dependency (breaks at soname changes): /'
 grep -E '^N: Name=' /proc/bus/input/devices | grep -iE 'quickspi|IPTSD|touchpad' | sed 's/^/  input: /'
 journalctl -b --no-pager -u 'iptsd@*' 2>/dev/null | tail -10
+echo "firmware resets: $(sl7-touchpad-revive show --line 2>&1 || echo 'sl7-touchpad-revive is not installed')"
+journalctl -kb --no-pager -o short-monotonic 2>/dev/null | grep -E 'intel_quickspi' | tail -12
+journalctl -b --no-pager -u sl7-touchpad-revive 2>/dev/null | tail -8
 echo "vte (GTK4 terminals): $(rpm -q vte291-gtk4 2>/dev/null || echo 'not installed')"
 sec "suspend (sl7-suspend-log.sh: pre/post per suspend; a pre without a post never resumed)"; tail -40 /var/log/sl7-suspend.log 2>&1
 echo "unclean boot ends in the journal: $(for b in $(journalctl --list-boots --no-pager 2>/dev/null | awk 'NR>1 && $1!=0{print $1}'); do journalctl -b "$b" --no-pager -o short 2>/dev/null | tail -1 | grep -v 'Journal stopped' | cut -c1-90; done | paste -sd'|')"

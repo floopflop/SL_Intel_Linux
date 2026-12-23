@@ -3,7 +3,7 @@
 #   sudo ./install.sh all        deps, kernel modules, configs, touchpad daemon, webcam stack
 #   sudo ./install.sh kernel     patched modules (DKMS when available, so kernel updates rebuild them; enrols the signing key when Secure Boot is on)
 #   sudo ./install.sh configs    udev/systemd/libinput/wireplumber/modprobe/dracut files, kernel command line, initramfs rebuild
-#   sudo ./install.sh iptsd      touchpad daemon fork with the fixes (builds first if needed), and sl7-touchpad
+#   sudo ./install.sh iptsd      touchpad daemon fork with the fixes (builds first if needed), sl7-touchpad, and the service that revives the pad when its firmware resets
 #   sudo ./install.sh libcamera  patched libcamera 0.7.2 + OV02C10 tuning (Fedora RPM rebuild, or from source)
 #   sudo ./install.sh vte        optional, Fedora: VTE rebuilt so touchpad scrolling in Ptyxis/Console TUI programs is sane
 #   sudo ./install.sh gui        sl7-settings: a window for every adjustable setting (touchpad, speakers, camera)
@@ -279,6 +279,21 @@ cmd_configs() {
   [ -n "${SKIP_REGEN:-}" ] || regen_initramfs
 }
 
+# The pad's firmware can reset itself, and the kernel's driver then leaves it without touches until the next
+# boot (the click still ticks). sl7-touchpad-revive.service follows the kernel log and binds the pad's
+# controller to its driver again when that happens. Restarted here, it reads the log of the whole boot
+# again: a reset that nothing has followed yet is dealt with now.
+install_touchpad_revive() {
+  install -D -m 755 "$D/tools/sl7-touchpad-revive" /usr/local/bin/sl7-touchpad-revive
+  install -D -m 644 "$D/configs/etc/systemd/system/sl7-touchpad-revive.service" /etc/systemd/system/sl7-touchpad-revive.service
+  systemctl daemon-reload
+  systemctl enable sl7-touchpad-revive.service >/dev/null 2>&1 || true
+  if systemctl restart sl7-touchpad-revive.service; then
+    case "$(/usr/local/bin/sl7-touchpad-revive show --line 2>/dev/null)" in *"NOT RE-INITIALIZED"*) sleep 4;; esac   # it is doing that now
+    echo "touchpad firmware resets: $(/usr/local/bin/sl7-touchpad-revive show --line 2>/dev/null)"
+  else echo "WARNING: sl7-touchpad-revive.service did not start (journalctl -b -u sl7-touchpad-revive): a reset of the pad's firmware leaves it without touches until a reboot"; fi
+}
+
 # iptsd/build.sh links fmt, spdlog and inih statically: their sonames change between distribution
 # releases (Fedora 44 -> 45 replaced libfmt.so.11 and libspdlog.so.1.15) and a dynamically linked
 # iptsd-check-device then fails to start, so the udev rule never requests iptsd@.service and the
@@ -367,6 +382,7 @@ cmd_iptsd() {
     else echo "  to change the click: sl7-touchpad; for every setting in a window: sudo $0 gui"; fi
   elif [ -n "$units" ]; then echo "iptsd running ($units) but no IPTSD Virtual Touchpad device yet; check: journalctl -b -u 'iptsd@*'"
   else echo "WARNING: no iptsd@ unit is running, the touchpad stays in the firmware's mouse mode. Check the udev helper on the touchpad's node (exit 0 expected): /usr/local/bin/iptsd-check-device /dev/hidrawN; echo \$?  then  udevadm info /dev/hidrawN | grep -E 'TAGS|SYSTEMD_WANTS'  and  journalctl -b -u 'iptsd@*'  (udevadm test does not run PROGRAM= and cannot show this)"; fi
+  install_touchpad_revive
 }
 
 # Installs the packages of one patched rebuild (libcamera, vte): $1 = directory of the RPMs, $2 = version-release
@@ -586,6 +602,11 @@ cmd_status() {
         else echo "  settings window: sl7-settings, but this iptsd only applies the click settings while it runs (run: sudo ./install.sh iptsd)"; fi
       else echo "  settings window: not installed (optional: sudo ./install.sh gui)"; fi
     else echo "  iptsd: $ib, NOT RUNNING (touchpad in firmware mouse mode; run: sudo ./install.sh iptsd, then: journalctl -b -u 'iptsd@*')"; fi
+  fi
+  # the pad's firmware can reset itself; the kernel's driver then leaves it without touches until its controller is bound again
+  if [ -d /sys/bus/pci/drivers/intel_quickspi ]; then
+    if [ -x /usr/local/bin/sl7-touchpad-revive ]; then echo "  touchpad firmware resets: $(/usr/local/bin/sl7-touchpad-revive show --line 2>/dev/null || echo unknown)"
+    else echo "  touchpad firmware resets: NOT WATCHED (sl7-touchpad-revive is not installed; a reset leaves the pad without touches until a reboot; run: sudo ./install.sh iptsd)"; fi
   fi
   local lc; lc=$(rpm -q libcamera 2>/dev/null) || lc=
   if [ -z "$lc" ]; then printf '  libcamera: %s\n' "$(cam --version 2>/dev/null | head -1 || echo unknown)"

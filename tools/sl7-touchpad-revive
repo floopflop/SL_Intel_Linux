@@ -1,0 +1,330 @@
+#!/usr/bin/python3 -I
+"""Bring the Surface Laptop 7's touchpad back after its firmware has reset itself.
+
+    sl7-touchpad-revive                 what this boot's kernel log says about such resets (no root)
+    sudo sl7-touchpad-revive now        re-initialize the pad now: two seconds without it, no reboot
+    sudo sl7-touchpad-revive test       pretend a reset and see that the service brings the pad back
+    sl7-touchpad-revive watch           what sl7-touchpad-revive.service runs: follow the kernel log and
+                                        re-initialize the pad whenever its firmware has reset itself
+
+The pad's firmware can restart on its own. The kernel's driver for the pad's controller, intel_quickspi,
+sees that, writes "Receive DIR" (a device initiated reset) into the log and does nothing else. From then on
+the firmware acknowledges every command and sends no touches: the click still ticks, because the firmware
+makes it by itself, and the pointer is dead until the next boot. Restarting iptsd does not help, and neither
+does sending the pad its settings again (the report switches, the latency mode, the input mode, the raw mode:
+all acknowledged, no touches). What helps is what the driver does when it starts: reset the pad through
+ACPI and read its descriptors again. Unbinding the controller from the driver and binding it again does
+that; udev then starts iptsd for the new device, as at boot.
+
+The service reads the kernel log from the start of the boot, so a reset from before it started is not
+missed, and it leaves a reset alone that was followed by a new enumeration of the pad (a new HID device
+below the same controller), whoever caused that.
+
+Seen once, 6 s into the boot of 2026-12-23: docs/engineering-log.md, that date.
+"""
+import errno
+import glob
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+SYS = os.environ.get("SL7_REVIVE_SYS", "/sys")                 # another tree, another log, no pauses: for tests
+KMSG = os.environ.get("SL7_REVIVE_KMSG", "/dev/kmsg")
+PAUSE = float(os.environ.get("SL7_REVIVE_PAUSE", "1"))         # seconds: before a revival, and between unbind and bind
+DRIVER = "intel_quickspi"
+UNIT = "sl7-touchpad-revive.service"
+GIVE_UP = (4, 600)                                             # this many revivals within this many seconds: no more
+GAVE_UP = 3                                                    # the exit status for that; the unit does not restart on it
+
+PCI = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]"
+HIDDEV = r"[0-9A-F]{4}:[0-9A-F]{4}:[0-9A-F]{4}\.[0-9A-F]{4}"
+TEST_MARK = "(test by sl7-touchpad-revive)"
+# intel_quickspi 0000:00:10.1: Receive DIR
+RESET = re.compile(rf"^{DRIVER} ({PCI}): Receive DIR( \(test[^)]*\))?\s*$")
+# input: quickspi-hid 045E:0C9F Mouse as /devices/pci0000:00/0000:00:10.1/0001:045E:0C9F.0008/input/input42
+# hid-multitouch 0001:045E:0C9F.0008: input,hidraw2: <UNKNOWN> HID v0.04 Mouse [quickspi-hid 045E:0C9F] on 0000:00:10.1
+REGISTERED = (re.compile(rf"/(?P<pci>{PCI})/(?P<hid>{HIDDEV})/input/"),
+              re.compile(rf"^hid-\S+ (?P<hid>{HIDDEV}): .* on (?P<pci>{PCI})\s*$"))
+RECORD = re.compile(r"^\d+,\d+,\d+,[^;]*;")                    # what /dev/kmsg puts in front of a message
+
+
+def say(text):
+    print(text, flush=True)
+
+
+class Log:
+    """What the kernel log says about firmware resets, message by message."""
+
+    def __init__(self):
+        self.pads = {}          # controller -> the HID device that was registered below it last
+        self.pending = set()    # controllers whose pad has reset since that device was registered
+        self.resets = 0         # resets by the firmware
+        self.tests = 0          # resets that `test` pretended
+
+    def feed(self, text):
+        m = RESET.match(text)
+        if m:
+            if m.group(2):
+                self.tests += 1
+            else:
+                self.resets += 1
+            self.pending.add(m.group(1))
+            return
+        for pattern in REGISTERED:
+            m = pattern.search(text)
+            if m:
+                # The driver for the HID device changes during a boot (hid-generic, then hid-multitouch) and
+                # the device stays the same. A device that was not there before means that the controller
+                # was probed again, and that resets the pad.
+                if self.pads.get(m["pci"]) != m["hid"]:
+                    self.pads[m["pci"]] = m["hid"]
+                    self.pending.discard(m["pci"])
+                return
+
+
+def message(line):
+    """The message of one line read from the kernel log, or None for a line that carries none."""
+    if not line or line[0] == " ":          # a record's dictionary: " SUBSYSTEM=pci", " DEVICE=+pci:0000:00:10.1"
+        return None
+    return RECORD.sub("", line, count=1)
+
+
+def controllers():
+    """The controllers that the driver has now."""
+    found = (os.path.basename(p) for p in glob.glob(os.path.join(SYS, "bus/pci/drivers", DRIVER, "*")))
+    return sorted(p for p in found if re.fullmatch(PCI, p))
+
+
+def pad(pci):
+    """The HID device below a controller, or None."""
+    found = (os.path.basename(p) for p in glob.glob(os.path.join(SYS, "bus/pci/devices", pci, "*")))
+    return next((p for p in sorted(found) if re.fullmatch(HIDDEV, p)), None)
+
+
+def revive(pci):
+    """Unbinds the controller from its driver and binds it again: (whether the pad is there again, what happened)."""
+    driver = os.path.join(SYS, "bus/pci/drivers", DRIVER)
+    if not os.path.isdir(os.path.join(SYS, "bus/pci/devices", pci)):
+        return False, f"there is no PCI device {pci}"
+
+    def bound():
+        return os.path.exists(os.path.join(driver, pci))
+
+    def write(name):
+        start = time.monotonic()
+        fd = os.open(os.path.join(driver, name), os.O_WRONLY)
+        try:
+            os.write(fd, pci.encode())
+        finally:
+            os.close(fd)
+        return f"{name} {(time.monotonic() - start) * 1000:.0f} ms"
+
+    took = []
+    if bound():
+        try:
+            took.append(write("unbind"))
+        except OSError as e:
+            return False, f"unbinding {pci} from {DRIVER}: {e}"
+    time.sleep(PAUSE)       # systemd stops the iptsd of the device that went, before udev asks for one for the new device
+    error = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2 * PAUSE)
+        try:
+            took.append(write("bind"))
+        except OSError as e:
+            error = e
+            continue
+        if bound():
+            return True, f"{pad(pci) or 'no HID device yet'} below {pci} ({', '.join(took)})"
+        error = "the driver did not take the device"
+    return False, f"binding {pci} to {DRIVER} failed three times: {error}"
+
+
+def watch():
+    """Follows the kernel log. Whenever everything in it has been read and a pad has reset since it was
+    enumerated last, that pad is revived."""
+    log = Log()
+    revivals = []                                   # when, for giving up
+    fd = os.open(KMSG, os.O_RDONLY | os.O_NONBLOCK)
+    due = None                                      # when the pad that has reset is revived
+    started = False
+    while True:
+        chunk = None
+        try:
+            chunk = os.read(fd, 65536)              # /dev/kmsg: one record for every read
+        except BlockingIOError:
+            pass
+        except OSError as e:
+            if e.errno == errno.EPIPE:              # records were overwritten before they were read: go on with the next
+                continue
+            raise
+        if chunk:
+            for line in chunk.decode("utf-8", "replace").split("\n"):
+                text = message(line)
+                if text is not None:
+                    log.feed(text)
+            continue
+        at_end = chunk is not None                  # the end of a file: a stand-in for the kernel log, in a test
+
+        # Everything that the log holds has been read.
+        if not started:
+            started = True
+            before = f"{log.resets} so far in this boot" if log.resets else "none so far in this boot"
+            say(f"watching the kernel log for resets of the touchpad's firmware ({before})")
+        if not log.pending:
+            due = None
+            if at_end:
+                return 0
+            select.select([fd], [], [])
+            continue
+        # A moment for the firmware to start up, and for what else the log has to say about it.
+        if due is None:
+            due = time.monotonic() + PAUSE
+        wait = due - time.monotonic()
+        if wait > 0:
+            if at_end:
+                time.sleep(wait)
+            else:
+                select.select([fd], [], [], wait)
+            continue
+        due = None
+        for pci in sorted(log.pending):
+            now = time.monotonic()
+            revivals = [t for t in revivals if now - t < GIVE_UP[1]]
+            if len(revivals) >= GIVE_UP[0]:
+                say(f"the touchpad's firmware has reset itself again, after {len(revivals)} revivals in "
+                    f"{GIVE_UP[1] // 60} minutes: leaving it alone. `sudo systemctl restart {UNIT}` tries again.")
+                return GAVE_UP
+            revivals.append(now)
+            say(f"the touchpad's firmware has reset itself (controller {pci}): binding it to {DRIVER} again")
+            ok, what = revive(pci)
+            say(f"touchpad revived: {what}" if ok else
+                f"TOUCHPAD NOT REVIVED: {what}. A reboot, or `sudo sl7-touchpad-revive now`, is what is left.")
+            # Revived: the new device is in the log and takes it off the list as well. Not revived: once is enough.
+            log.pending.discard(pci)
+
+
+def boot_log():
+    """This boot's kernel messages from the journal, which members of wheel and adm may read (the kernel's own
+    buffer is root's); None when there are none to be had."""
+    try:
+        out = subprocess.run(["journalctl", "-k", "-b", "-o", "cat", "--no-pager"], capture_output=True, text=True,
+                             errors="replace", timeout=60, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [line for line in out.splitlines() if line.strip()] or None
+
+
+def read_boot_log():
+    lines = boot_log()
+    log = Log()
+    for line in lines or []:
+        log.feed(line)
+    return log, lines is not None
+
+
+def watched():
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", UNIT], timeout=10,
+                              stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def show(one_line):
+    log, readable = read_boot_log()
+    tests = f" (and {log.tests} pretended by `test`)" if log.tests else ""
+    if not readable:
+        resets = "unknown: this boot's kernel log cannot be read (try with sudo)"
+    elif log.pending:
+        resets = (f"{log.resets} in this boot{tests}, and the pad was NOT RE-INITIALIZED after the last one: "
+                  "no touches until:  sudo sl7-touchpad-revive now")
+    elif log.resets:
+        resets = f"{log.resets} in this boot{tests}, the pad was re-initialized"
+    else:
+        resets = f"none in this boot{tests}"
+    service = (f"watched by {UNIT}" if watched() else
+               f"NOT WATCHED: {UNIT} is not running, a reset leaves the pad without touches until a reboot "
+               "(run: sudo ./install.sh iptsd)")
+    if one_line:
+        say(f"{resets}; {service}")
+        return 0
+    found = controllers()
+    for pci in found:
+        say(f"controller {pci} ({DRIVER}), pad {pad(pci) or 'MISSING'}")
+    if not found:
+        say(f"no controller is bound to {DRIVER}")
+    say(f"resets of the pad's firmware: {resets}")
+    say(service)
+    return 0
+
+
+def need_root():
+    if os.geteuid() != 0 and SYS == "/sys":
+        raise SystemExit("this needs root: run it with sudo")
+
+
+def now(targets):
+    need_root()
+    if not targets:
+        # also a controller that the driver has lost: the log knows it from before
+        log, _ = read_boot_log()
+        targets = sorted(set(controllers()) | {p for p in set(log.pads) | log.pending
+                                               if os.path.isdir(os.path.join(SYS, "bus/pci/devices", p))})
+    if not targets:
+        raise SystemExit(f"no controller is bound to {DRIVER}, and this boot's kernel log names none")
+    failed = 0
+    for pci in targets:
+        if not re.fullmatch(PCI, pci):
+            raise SystemExit(f"{pci} is not a PCI address like 0000:00:10.1")
+        ok, what = revive(pci)
+        say(f"touchpad revived: {what}" if ok else f"NOT REVIVED: {what}")
+        failed += not ok
+    return 1 if failed else 0
+
+
+def test():
+    """Writes the driver's message into the kernel log and waits for the service to enumerate the pad anew."""
+    need_root()
+    found = controllers()
+    if not found:
+        raise SystemExit(f"no controller is bound to {DRIVER}")
+    if not watched():
+        raise SystemExit(f"{UNIT} is not running: there is nothing to test (sudo ./install.sh iptsd)")
+    pci = found[0]
+    before = pad(pci)
+    with open(KMSG, "w") as f:
+        f.write(f"{DRIVER} {pci}: Receive DIR {TEST_MARK}\n")
+    say(f"pretended a reset of the pad below {pci} (it was {before}); waiting for the service")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        after = pad(pci)
+        if after and after != before:
+            say(f"PASS: the pad is back as {after}. Move a finger on it.")
+            return 0
+    say(f"FAIL: no new pad below {pci} after 30 s. See: journalctl -b -u {UNIT}")
+    return 1
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] == "show":
+        if a[1:] not in ([], ["--line"]):
+            raise SystemExit(__doc__)
+        return show(a[1:] == ["--line"])
+    if a[0] == "now":
+        return now(a[1:])
+    if a == ["test"]:
+        return test()
+    if a == ["watch"]:
+        return watch()
+    raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

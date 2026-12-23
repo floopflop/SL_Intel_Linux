@@ -1,0 +1,19 @@
+[Unit]
+Description=Re-initialize the Surface Laptop 7 touchpad when its firmware has reset itself
+# The pad's firmware can restart on its own ("intel_quickspi ...: Receive DIR" in the kernel log; seen
+# 6 s into a boot on 2026-12-23). The kernel's driver only notes it, and the pad then sends no touches
+# until its controller is bound to the driver again: the click still ticks, the pointer is dead until
+# the next boot. This binds it again. It reads the kernel log from the start of the boot, so a reset
+# from before this unit started is not missed.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/bin/sl7-touchpad-revive watch
+Restart=on-failure
+RestartSec=5
+# 3: the firmware kept resetting and the program has stopped reviving it; started again it would go on
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=multi-user.target

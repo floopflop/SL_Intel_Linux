@@ -14,6 +14,8 @@ for k in /lib/modules/*; do
   rm -f "$k"/{updates,extra}/{surface_aggregator_registry,ov02c10,snd-soc-sdw-utils,intel-ipu7-isys}.ko{,.xz,.zst,.gz}
   depmod -a "$(basename "$k")" 2>/dev/null
 done
+# the unit that brings the touchpad back after a reset of its firmware: stopped before its files go (the unit file is one of configs/)
+systemctl disable --now sl7-touchpad-revive.service 2>/dev/null; rm -f /usr/local/bin/sl7-touchpad-revive
 (cd "$D/configs" && find . -type f ! -path ./etc/libinput/local-overrides.quirks | while read -r f; do rm -f "/${f#./}"; done)
 # libinput's one file of local quirks may hold other people's sections: only this repository's goes, and the file with it when nothing else is in it
 python3 -I "$D/tools/quirks-section.py" remove /etc/libinput/local-overrides.quirks

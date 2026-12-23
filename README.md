@@ -31,7 +31,7 @@ The parts, one by one:
 | `sudo ./install.sh deps` | Build dependencies (Fedora; elsewhere it prints the list) |
 | `sudo ./install.sh kernel` | The four patched modules, through DKMS, signed for Secure Boot |
 | `sudo ./install.sh configs` | udev, systemd, modprobe, dracut, libinput and WirePlumber files, the kernel command line, a new initramfs |
-| `sudo ./install.sh iptsd` | The touchpad daemon and `sl7-touchpad` |
+| `sudo ./install.sh iptsd` | The touchpad daemon, `sl7-touchpad`, and the service that revives the pad when its firmware resets |
 | `sudo ./install.sh libcamera` | Patched libcamera 0.7.2 and the camera tuning |
 | `sudo ./install.sh gui` | `sl7-settings`, the settings window |
 | `./install.sh audio` | The second step, after the reboot, per user and without sudo: Microsoft's speaker tuning, run by PipeWire |
@@ -52,6 +52,7 @@ VTE packages, the per-user speaker processing, the enrolled signing key.
 | Webcam trails | Flickering line fragments behind moving objects: IPU7 capture DMA does not snoop the CPU caches | `intel-ipu7-isys` flushes each buffer when it is queued and dequeued |
 | Webcam picture | Vignetting, poor white balance, slow exposure, noise, mains flicker bands | libcamera patch and tuning: lens shading from the module EEPROM, shading-aware AWB, fast exposure, anti-banding, denoise, YUYV output |
 | Touchpad | Pointer twitches at touch-down and lift-off, gestures blink, two close fingers merge, scrolling too fast, no palm rejection, daemon stopped by package updates | Our iptsd fork (`iptsd/build.sh`) and `configs/`; click weight and haptic strength become adjustable |
+| Touchpad dead until a reboot | The pad's firmware resets itself (`Receive DIR` in the kernel log, seen once during a boot); the kernel's driver only notes it, and the pad then clicks but sends no touches | `sl7-touchpad-revive.service` binds the pad's controller to its driver again: back within seconds |
 | Keyboard dead at the login screen | The SAM keyboard appears about 8 s into boot | SAM modules loaded early (`modules-load.d`) |
 | Keyboard, battery, power button dead for a whole boot | The SAM driver loads before the pin controller and gives up (`failed to setup IRQ`) | modprobe softdep (`modprobe.d`) |
 | Camera gone after a DKMS build | The IPU7 driver probes inside the initramfs, without its firmware | dracut omit list (`dracut.conf.d`) |
@@ -96,6 +97,10 @@ SAM is the Surface Aggregator Module, the embedded controller behind the keyboar
   changing a library version.
 - It goes to `/usr/local`, with the tuned configuration (`configs/etc/iptsd.d/`), a libinput palm
   quirk and udev rules. A service restarts it after every resume.
+- `sl7-touchpad-revive.service` (`tools/sl7-touchpad-revive watch`) follows the kernel log. When the
+  pad's firmware has reset itself, it unbinds the pad's controller from `intel_quickspi` and binds it
+  again, which resets and enumerates the pad as a boot does; udev then starts iptsd for the new
+  device. Nothing less brings the touches back. `sudo sl7-touchpad-revive test` tries it out.
 - The quirk is a marked block in `/etc/libinput/local-overrides.quirks`; other entries in that file
   are kept, also by `uninstall.sh`.
 
@@ -206,6 +211,7 @@ messages: `journalctl -kb`.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Touchpad twitchy, no gestures, no palm rejection | iptsd is not running; the pad is in the firmware's mouse mode | `sudo ./install.sh iptsd` (no reboot). Log: `journalctl -b -u 'iptsd@*'` |
+| Touchpad dead, but a press still ticks; `intel_quickspi ...: Receive DIR` in the log | The pad's firmware reset itself and nothing re-initialized it (`sl7-touchpad-revive.service` not installed or not running) | `sudo sl7-touchpad-revive now` (no reboot), or `sudo ./install.sh iptsd`, which installs the service. Without either: `echo 0000:00:10.1 \| sudo tee /sys/bus/pci/drivers/intel_quickspi/unbind`, then the same with `bind`. Log: `journalctl -b -u sl7-touchpad-revive` |
 | Keyboard, battery, AC and power button missing for a boot; `surface_serial_hub ... failed to setup IRQ` in the log | The SAM driver probed before the pin controller | `sudo ./install.sh configs`, then reboot. An external keyboard works meanwhile |
 | Camera missing; `ipu7_fw.bin failed` early in the log | The IPU7 driver was loaded from the initramfs | The same |
 | Modules fail with `Unknown symbol` | A kernel without its `kernel-modules` (Fedora: installing `dkms` can pull in a new `kernel-core` alone) | `sudo ./install.sh deps`, then reboot |
@@ -235,6 +241,7 @@ messages: `journalctl -kb`.
 |---|---|
 | `tools/report.sh` | Everything about an installation in one file: `sudo ./tools/report.sh > report.txt`. Attach it when you report a problem |
 | `tools/sl7-touchpad` | Click weight and haptic strength (installed to `/usr/local/bin`) |
+| `tools/sl7-touchpad-revive` | What the kernel log says about resets of the pad's firmware; `now` re-initializes the pad, `test` pretends a reset (root); `watch` is the service (installed to `/usr/local/bin`) |
 | `tools/tpcheck.sh` | Which device feeds libinput: iptsd or the firmware's mouse mode (root) |
 | `tools/capture-feel.py`, `capture2.sh`, `capture.py` | Prompted touchpad recordings (root); `iptsd-replay` reads the first two |
 | `tools/metrics.py`, `hmstats.py` | Analyse an `iptsd-replay` run of such a recording |
@@ -243,7 +250,7 @@ messages: `journalctl -kb`.
 | `audio/measure.py` | Speaker response with a microphone, in stepped tones |
 | `libcamera/tools/` | `snap.py` (a frame as PNG), `aetrace.py` (exposure per frame), `noise.py`, `tnoise.py`, `latency.py`, `sensor-reset.py`, `camdbg` (root: sensor registers, EEPROM dump). Close camera applications first |
 | `libcamera/tools/gen-ov02c10-tuning.py`, `eeprom_nvm.py`, `cpff.py` | Regenerate the tuning for your own module, from `camdbg eeprom 8192` and the `.aiqb` file of the Windows driver (not shipped here) |
-| `gui/tests/`, `firmware/tests/`, `audio/tests/` | Offline tests of the settings window, the firmware tool and the speaker plugin |
+| `gui/tests/`, `firmware/tests/`, `audio/tests/`, `tools/tests/` | Offline tests of the settings window, the firmware tool, the speaker plugin and the touchpad revival |
 
 ## License
 

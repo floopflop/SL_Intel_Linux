@@ -2610,3 +2610,106 @@ of how much quieter top volume became because the stock compressor lifted quiet 
 Microsoft's chain does not. The only way to more loudness would be gain in front of Microsoft's limiter:
 peaks unchanged, dynamic material up to 5 dB louder, dense music more compressed at the top, average
 power up. Decision (user): "leave the audio tuning as it is".
+
+## 2026-12-23: the touchpad dead after a boot, the click still ticking; the pad's firmware had reset itself; `sl7-touchpad-revive`
+
+Report: "today's dnf update broke the touchpad. The haptics are still working, but tracking/pointing is dead."
+
+Not the update. Its transaction (10:19, 17 packages: firefox, brltty, nbdkit, xen-libs, libopenmpt,
+perl-Net-SSLeay) has nothing that the pad passes through. Kernel 7.3.10 and its initramfs are from the
+update of Dec 22 and had booted twice with a working pad; iptsd, its udev rule and the configuration are
+those of Dec 18. What was different is the boot that followed the update (10:21:40):
+
+- `[6.342] intel_quickspi 0000:00:10.1: Receive DIR` and `[11.378] ... Wait Set Report Response timeout,
+  ret:0`. Neither line is in any of the eight earlier boots in the journal.
+- iptsd started as always (11.4 s instead of 6.5: `iptsd-check-device`, which udev runs for the hidraw
+  node, sat for 5 s in its `open()`), logged ClickForce and HapticIntensity within 2 ms, and then got
+  nothing: 11 ms of CPU and 16 context switches in 20 minutes, no "The firmware reports click
+  thresholds". The controller's interrupt count stood at 78.
+- The click ticked because the firmware makes it by itself.
+
+What the kernel does, read in the v7.3.10 sources:
+- `quickspi_handle_input_data()`: a RESET_RESPONSE outside the driver's own reset is a `dev_info("Receive
+  DIR")` and nothing else. DIR is a device initiated reset: the firmware restarted. The reset flow
+  (`reset_tic()`: `_RST` through ACPI, the reset response, the device descriptor) runs in probe, in
+  restore, and in resume for a device that is not wake-enabled. This pad is (`power/wakeup` enabled), so
+  a suspend would not have run it either (not tried).
+- hid-multitouch sends Input Mode, Surface Switch, Button Switch and Latency Mode (reports 132, 133, 134
+  here) in probe, and then only when the HID device is opened for the first time and closed for the last
+  (`mt_on_hid_hw_open/close`). The open of `iptsd-check-device` at 6.3 s was such a first open; one of its
+  Set Reports is the one that timed out, and the 5 s were spent there. gnome-shell has the firmware's own
+  nodes open from the greeter on (event9, event10), so the device is never closed and nothing is sent
+  again. `intel_quickspi` does not pass suspend and resume on to the HID driver; `mt_resume` is never
+  reached.
+- Two things beside the point, from the same reading: `quickspi_set_report()` clears `set_report_cmpl`
+  only after a wait that succeeded, so an answer that arrives after a timeout makes the next request
+  return at once (not observed); and probe drops the runtime PM count twice, so a second probe logs
+  "Runtime PM usage count underflow!" (seen, harmless: the count stays at 0, the controller suspends and
+  resumes as before).
+
+Why the firmware reset: not known. One guess was checked and is wrong: that the pad had been left
+unopened for too long between hid-multitouch binding in the initramfs and udev starting on the root
+file system. That time was 3.2 to 3.6 s in six boots, 4.34 s in this one, and 4.47 s on Dec 19 at 20:36,
+with no reset.
+
+What the pad needed, by experiment (a script run by the user with sudo; after each step, five seconds of
+one finger moving on the pad, counting events on the virtual touchpad, on the firmware's nodes, and the
+controller's interrupts):
+
+| Step | Virtual touchpad | Firmware's nodes | Interrupts |
+|---|---|---|---|
+| nothing | 0 | 0 | +0 |
+| iptsd restarted (681 ms: every command acknowledged) | 0 | 0 | +0 |
+| report 133 = 03 (Surface and Button Switch on), 134 = 00 (latency normal): acknowledged in 1 ms | 0 | 0 | +0 |
+| report 132 = 03 (Input Mode), iptsd restarted | 0 | 0 | +0 |
+| `intel_quickspi` unbound (56 ms) and bound again (297 ms) | 3352 | 0 | +644 |
+
+So after such a reset the firmware answers and stays silent, whatever it is told, until the host resets
+and enumerates it again. udev started iptsd for the new HID device (0001:045E:0C9F.0008) a second after
+the bind, and three seconds later the firmware reported its click thresholds.
+
+The fix: `tools/sl7-touchpad-revive`, and `sl7-touchpad-revive.service` running its `watch`.
+- It reads `/dev/kmsg` from the start of the boot (the reset came 0.2 s after udev started on the root
+  file system; no unit of ours is up that early) and then follows it. A reset counts until a new HID
+  device has been registered below the same controller: the device's instance number is new with every
+  probe and stays through the change of its driver from hid-generic to hid-multitouch. That is also
+  what keeps a restart of the service, or a rebind by hand, from causing another one.
+- When the log has been read to its end and a reset is open, it waits a second, unbinds the controller
+  and binds it again (three tries), and says in the journal what it did. Four revivals in ten minutes
+  and it stops, with exit status 3, which the unit does not restart on: a firmware that resets in a
+  loop is not helped by rebinding in a loop.
+- `sl7-touchpad-revive` alone says what the boot's log holds (through the journal, no root), `now` does
+  the rebind by hand, `test` writes the driver's line into the kernel log, marked as a test, and waits
+  for the service to bring a new pad.
+- `install.sh iptsd` installs and enables it; `status`, `uninstall.sh`, `tools/report.sh` and the README
+  know it.
+
+Not done: handling the reset where it belongs, in `intel_quickspi` (run the reset flow, tell the HID
+driver). It would put the THC modules into the DKMS set and the initramfs, and it could not be tried:
+nothing here makes the firmware reset on demand. It is a report for the driver's maintainers.
+
+Checked: `tools/tests/check.py`, 32 checks (the log reader on this boot's messages; whole runs of watch,
+show and now against a file of records and a stand-in for /sys; giving up; `test`); `install.sh status`
+and `sl7-touchpad-revive` on this machine, which read "1 in this boot, the pad was re-initialized".
+
+Then on this machine, as root (`sudo ./install.sh iptsd`, `sudo sl7-touchpad-revive test`), same boot:
+- The service started at 10:57:47.80 and said "watching the kernel log for resets of the touchpad's
+  firmware (1 so far in this boot)" 70 ms later: it had read the boot's log from `/dev/kmsg`, found the
+  reset of 10:21 and, after it, the device that the rebind by hand had registered at 10:42, and did
+  nothing. Starting the service on a pad that works does not rebind it.
+- `test` wrote its line at 10:57:48.04. The service announced the revival at 10:57:49.04 (the second it
+  waits) and was done at 10:57:50.38: unbind 52 ms, bind 293 ms, the pad back as `0001:045E:0C9F.0009`.
+  The old iptsd left with "IOCTL ... failed: No such device" and its unit stopped cleanly, udev started
+  `iptsd@dev-hidraw2.service` again at 10:57:50.25, and it had the firmware's click thresholds at
+  10:57:53.79, which come with touch data. `test` said PASS.
+- The kernel says "THC interrupt already quiesce" and "Runtime PM usage count underflow!" with every
+  rebind, by the service as by hand. The pad works after both.
+- `install.sh status` and `sl7-touchpad-revive` now read "1 in this boot (and 1 pretended by `test`),
+  the pad was re-initialized; watched by sl7-touchpad-revive.service". The test's line is in the journal
+  under `-k` as the kernel's lines are, with "unknown" where they have "kernel".
+
+Not run: a reset by the firmware itself with the service running (the one real line this boot has is in
+the offline checks, and the test's line differs from it by its mark only); a boot with the service
+enabled, where it starts at multi-user.target, some seconds after the moment the reset came this time,
+and may meet hid-multitouch still waiting for its answer; giving up after four revivals, on the real
+pad; `uninstall.sh`.
